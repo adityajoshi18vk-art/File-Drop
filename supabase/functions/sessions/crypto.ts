@@ -1,0 +1,74 @@
+const SECRET_BYTES_LENGTH = 32; // 256 bits of CSPRNG entropy
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i] ?? 0);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let hex = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += (bytes[i] ?? 0).toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+/**
+ * Generates a 32-byte (256-bit) cryptographically random bearer token encoded as base64url.
+ */
+export function generateOpaqueSecret(): string {
+  const bytes = new Uint8Array(SECRET_BYTES_LENGTH);
+  crypto.getRandomValues(bytes);
+  return bytesToBase64Url(bytes);
+}
+
+/**
+ * Generates a cryptographically random two-digit match number (0..99) using
+ * rejection sampling to avoid modulo bias.
+ */
+export function generateMatchNumber(): number {
+  const buffer = new Uint8Array(1);
+  // 200 is the largest multiple of 100 below 256.
+  while (true) {
+    crypto.getRandomValues(buffer);
+    const value = buffer[0] ?? 255;
+    if (value < 200) {
+      return value % 100;
+    }
+  }
+}
+
+/**
+ * Computes a lowercase SHA-256 hex digest using Web Crypto.
+ *
+ * NOTE: SHA-256 is appropriate ONLY for high-entropy secrets (>= 128 bits, here 256 bits).
+ * Do NOT use plain SHA-256 for low-entropy 6-digit codes; the future code flow must use
+ * a keyed HMAC-SHA-256 with a server-side pepper plus rate limiting and sender approval.
+ */
+export async function sha256Hex(value: string): Promise<string> {
+  const encoded = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest('SHA-256', encoded);
+  return bytesToHex(new Uint8Array(digest));
+}
+
+/**
+ * Constant-time string comparison over UTF-8 byte arrays.
+ */
+export function constantTimeEqual(a: string, b: string): boolean {
+  const encoder = new TextEncoder();
+  const aBytes = encoder.encode(a);
+  const bBytes = encoder.encode(b);
+
+  if (aBytes.length !== bBytes.length) {
+    return false;
+  }
+
+  let diff = 0;
+  for (let i = 0; i < aBytes.length; i += 1) {
+    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
+  }
+  return diff === 0;
+}

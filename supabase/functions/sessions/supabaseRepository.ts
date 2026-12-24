@@ -1,0 +1,289 @@
+import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2';
+import type {
+  CreateSessionInput,
+  JoinSessionResult,
+  RateLimitResult,
+  SessionRecord,
+  SessionRepository,
+  SessionRole,
+  SignedUploadResult,
+  StorageAdapter,
+  StorageObjectMetadata,
+  TransitionPayload,
+  TransitionResult,
+} from './types.ts';
+
+/**
+ * Resolves the server-only Supabase key, preferring the modern JSON dictionary
+ * `SUPABASE_SECRET_KEYS` (`{"default":"sb_secret_..."}`) and falling back to the
+ * legacy `SUPABASE_SERVICE_ROLE_KEY` during the deprecation transition window.
+ */
+export function resolveServerApiKey(envGet: (name: string) => string | undefined): string {
+  const secretKeysRaw = envGet('SUPABASE_SECRET_KEYS');
+  if (secretKeysRaw) {
+    const parsed = JSON.parse(secretKeysRaw) as Record<string, unknown>;
+    const defaultKey = parsed['default'];
+    if (typeof defaultKey === 'string' && defaultKey.length > 0) {
+      return defaultKey;
+    }
+  }
+
+  const legacyKey = envGet('SUPABASE_SERVICE_ROLE_KEY');
+  if (legacyKey && legacyKey.length > 0) {
+    return legacyKey;
+  }
+
+  throw new Error('Missing server Supabase secret key configuration.');
+}
+
+function createAdminClient(supabaseUrl: string, serverKey: string): SupabaseClient {
+  return createClient(supabaseUrl, serverKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+  });
+}
+
+export function createSupabaseRepository(
+  supabaseUrl: string,
+  serverKey: string,
+): SessionRepository {
+  const client = createAdminClient(supabaseUrl, serverKey);
+
+  return {
+    async createSession(input: CreateSessionInput): Promise<SessionRecord> {
+      const { data, error } = await client
+        .from('sessions')
+        .insert({
+          id: input.id,
+          receiver_hash: input.receiver_hash,
+          join_hash: input.join_hash,
+          match_number: input.match_number,
+          status: 'waiting',
+          expires_at: input.expires_at,
+        })
+        .select(
+          'id, receiver_hash, join_hash, sender_hash, match_number, status, file_path, file_name, file_size, mime_type, text_body, created_at, expires_at',
+        )
+        .single();
+
+      if (error || !data) {
+        throw new Error('Database insert failed.');
+      }
+
+      return data as SessionRecord;
+    },
+
+    async getSessionById(sessionId: string): Promise<SessionRecord | null> {
+      const { data, error } = await client
+        .from('sessions')
+        .select(
+          'id, receiver_hash, join_hash, sender_hash, match_number, status, file_path, file_name, file_size, mime_type, text_body, created_at, expires_at',
+        )
+        .eq('id', sessionId)
+        .maybeSingle();
+
+      if (error) {
+        throw new Error('Database query failed.');
+      }
+
+      return (data as SessionRecord | null) ?? null;
+    },
+
+    async joinSession(
+      sessionId: string,
+      joinHash: string,
+      senderHash: string,
+    ): Promise<JoinSessionResult> {
+      const { data, error } = await client.rpc('join_session', {
+        p_session_id: sessionId,
+        p_join_hash: joinHash,
+        p_sender_hash: senderHash,
+      });
+
+      if (error || !Array.isArray(data) || data.length === 0) {
+        throw new Error('Database join RPC failed.');
+      }
+
+      return data[0] as JoinSessionResult;
+    },
+
+    async transitionSession(
+      sessionId: string,
+      actorRole: SessionRole,
+      actorHash: string,
+      targetStatus: 'cancelled' | 'done' | 'uploading' | 'ready',
+      payload?: TransitionPayload,
+    ): Promise<TransitionResult> {
+      const { data, error } = await client.rpc('transition_session_state', {
+        p_session_id: sessionId,
+        p_actor_role: actorRole,
+        p_actor_hash: actorHash,
+        p_target_status: targetStatus,
+        p_file_path: payload?.file_path ?? null,
+        p_file_name: payload?.file_name ?? null,
+        p_file_size: payload?.file_size ?? null,
+        p_mime_type: payload?.mime_type ?? null,
+        p_text_body: payload?.text_body ?? null,
+      });
+
+      if (error || !Array.isArray(data) || data.length === 0) {
+        throw new Error('Database transition RPC failed.');
+      }
+
+      return data[0] as TransitionResult;
+    },
+
+    async expireSessionIfOverdue(sessionId: string): Promise<SessionRecord | null> {
+      const { data, error } = await client
+        .from('sessions')
+        .update({ status: 'expired', completed_at: new Date().toISOString(), join_hash: null })
+        .eq('id', sessionId)
+        .in('status', ['waiting', 'joined', 'uploading', 'ready'])
+        .lte('expires_at', new Date().toISOString())
+        .select(
+          'id, receiver_hash, join_hash, sender_hash, match_number, status, file_path, file_name, file_size, mime_type, text_body, created_at, expires_at',
+        )
+        .maybeSingle();
+
+      if (error) {
+        throw new Error('Database expiry update failed.');
+      }
+
+      return (data as SessionRecord | null) ?? null;
+    },
+
+    async markStorageDeleted(sessionId: string): Promise<boolean> {
+      const { data, error } = await client.rpc('mark_session_storage_deleted', {
+        p_session_id: sessionId,
+      });
+      if (error) {
+        throw new Error('Database mark deleted RPC failed.');
+      }
+      return Boolean(data);
+    },
+
+    async getActiveStorageBytes(): Promise<number> {
+      const { data, error } = await client.rpc('get_active_storage_bytes');
+      if (error) {
+        throw new Error('Database storage cap check failed.');
+      }
+      return typeof data === 'number' ? data : Number(data ?? 0);
+    },
+
+    async checkRateLimit(
+      bucketKey: string,
+      limit: number,
+      windowSeconds: number,
+    ): Promise<RateLimitResult> {
+      const { data, error } = await client.rpc('check_and_increment_rate_limit', {
+        p_bucket_key: bucketKey,
+        p_limit: limit,
+        p_window_seconds: windowSeconds,
+      });
+      if (error || !Array.isArray(data) || data.length === 0) {
+        throw new Error('Database rate limit RPC failed.');
+      }
+      return data[0] as RateLimitResult;
+    },
+  };
+}
+
+export function createSupabaseStorageAdapter(
+  supabaseUrl: string,
+  serverKey: string,
+  bucketName: string,
+): StorageAdapter {
+  const client = createAdminClient(supabaseUrl, serverKey);
+
+  return {
+    async createSignedUploadUrl(path: string, _contentType: string): Promise<SignedUploadResult> {
+      const { data, error } = await client.storage
+        .from(bucketName)
+        .createSignedUploadUrl(path, { upsert: false });
+
+      if (error || !data?.signedUrl) {
+        throw new Error('Could not create signed upload URL.');
+      }
+
+      // Supabase signed upload URLs are short-lived (~2 hours in Storage defaults);
+      // late uploads arriving after session expiry/cancel are actively purged.
+      return { uploadUrl: data.signedUrl, expiresInSeconds: 120 };
+    },
+
+    async createSignedDownloadUrl(
+      path: string,
+      expiresInSeconds: number,
+      downloadFilename: string,
+    ): Promise<string> {
+      const { data, error } = await client.storage
+        .from(bucketName)
+        .createSignedUrl(path, expiresInSeconds, { download: downloadFilename });
+
+      if (error || !data?.signedUrl) {
+        throw new Error('Could not create signed download URL.');
+      }
+
+      return data.signedUrl;
+    },
+
+    async getObjectMetadata(path: string): Promise<StorageObjectMetadata | null> {
+      const slashIdx = path.lastIndexOf('/');
+      const folder = slashIdx >= 0 ? path.slice(0, slashIdx) : '';
+      const name = slashIdx >= 0 ? path.slice(slashIdx + 1) : path;
+
+      const { data, error } = await client.storage.from(bucketName).list(folder, {
+        search: name,
+        limit: 10,
+      });
+
+      if (error || !data) {
+        throw new Error('Could not inspect storage object.');
+      }
+
+      const match = data.find((item) => item.name === name);
+      if (!match) {
+        return null;
+      }
+
+      const meta = match.metadata as Record<string, unknown> | null;
+      const rawSize = meta?.['size'];
+      const rawMime = meta?.['mimetype'];
+
+      return {
+        path,
+        size: typeof rawSize === 'number' ? rawSize : Number(rawSize ?? 0),
+        mimeType: typeof rawMime === 'string' ? rawMime : null,
+      };
+    },
+
+    async downloadObjectBytes(path: string): Promise<Uint8Array | null> {
+      const { data, error } = await client.storage.from(bucketName).download(path);
+      if (error || !data) {
+        return null;
+      }
+      const buffer = await data.arrayBuffer();
+      return new Uint8Array(buffer);
+    },
+
+    async removeObjects(paths: readonly string[]): Promise<void> {
+      if (paths.length === 0) return;
+      const { error } = await client.storage.from(bucketName).remove([...paths]);
+      if (error) {
+        throw new Error('Could not delete storage objects.');
+      }
+    },
+
+    async listSessionObjects(sessionId: string): Promise<readonly string[]> {
+      const { data, error } = await client.storage.from(bucketName).list(sessionId, {
+        limit: 100,
+      });
+      if (error || !data) {
+        return [];
+      }
+      return data.filter((item) => item.name.length > 0).map((item) => `${sessionId}/${item.name}`);
+    },
+  };
+}

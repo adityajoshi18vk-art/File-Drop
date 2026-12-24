@@ -1,0 +1,10 @@
+node_modules
+dist
+build
+coverage
+playwright-report
+test-results
+supabase/.temp
+supabase/.branches
+package-lock.json
+FileDrop Project Document.docx

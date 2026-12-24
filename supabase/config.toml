@@ -1,0 +1,43 @@
+# Local Supabase configuration for File Drop.
+# Run `supabase start` after installing the Supabase CLI to start local services.
+
+project_id = "file-drop"
+
+[api]
+enabled = true
+port = 54321
+schemas = ["public"]
+extra_search_path = ["public", "extensions"]
+max_rows = 100
+
+[db]
+port = 54322
+shadow_port = 54320
+major_version = 15
+
+[studio]
+enabled = true
+port = 54323
+
+[storage]
+enabled = true
+file_size_limit = "25MiB"
+
+[auth]
+enabled = false
+site_url = "http://127.0.0.1:5173"
+
+[edge_runtime]
+enabled = true
+policy = "per_worker"
+inspector_port = 8083
+
+# File Drop uses opaque per-session bearer secrets rather than Supabase user JWTs.
+# Gateway JWT verification is disabled so each function enforces its own strict auth.
+[functions.sessions]
+verify_jwt = false
+
+# Cleanup is invoked strictly by the trusted scheduler using CLEANUP_SECRET
+# (constant-time verified inside the function; never exposed to browsers).
+[functions.cleanup]
+verify_jwt = false
