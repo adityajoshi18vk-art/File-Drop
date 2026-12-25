@@ -160,6 +160,8 @@ function createTextHarness() {
     repository,
     storage,
     allowedOrigins: parseAllowedOrigins('https://filedrop.example'),
+    ipHashPepper: 'test-ip-hash-pepper-at-least-32-chars-long-002',
+    trustedProxy: { trustCfConnectingIp: true },
     now: () => now,
   });
 

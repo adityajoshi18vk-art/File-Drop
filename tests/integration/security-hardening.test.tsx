@@ -153,6 +153,8 @@ function createRateLimitHarness(overrides?: {
     repository,
     storage,
     allowedOrigins: parseAllowedOrigins('https://filedrop.example'),
+    ipHashPepper: 'test-ip-hash-pepper-at-least-32-chars-long-004',
+    trustedProxy: { trustCfConnectingIp: true },
     now: () => now,
     ...overrides,
   });
@@ -161,14 +163,15 @@ function createRateLimitHarness(overrides?: {
 }
 
 describe('trusted client IP resolution (regression)', () => {
-  it('prefers cf-connecting-ip over spoofed X-Forwarded-For', () => {
+  it('prefers cf-connecting-ip over spoofed X-Forwarded-For only when explicitly enabled', () => {
     const req = new Request('https://api.example/sessions', {
       headers: {
         'cf-connecting-ip': '203.0.113.10',
         'x-forwarded-for': '1.2.3.4, 203.0.113.10',
       },
     });
-    expect(resolveClientIp(req)).toBe('203.0.113.10');
+    expect(resolveClientIp(req)).toBe('unknown');
+    expect(resolveClientIp(req, { trustCfConnectingIp: true })).toBe('203.0.113.10');
   });
 
   it('ignores X-Forwarded-For by default and rejects malformed header injection', () => {
@@ -180,7 +183,7 @@ describe('trusted client IP resolution (regression)', () => {
     const badCf = new Request('https://api.example/sessions', {
       headers: { 'cf-connecting-ip': 'not-an-ip; DROP TABLE sessions' },
     });
-    expect(resolveClientIp(badCf)).toBe('unknown');
+    expect(resolveClientIp(badCf, { trustCfConnectingIp: true })).toBe('unknown');
   });
 
   it('reads X-Forwarded-For strictly from the right when trustedProxyHops is set', () => {

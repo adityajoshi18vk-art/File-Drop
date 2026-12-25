@@ -4,8 +4,14 @@ import type {
   CleanupRepository,
   CleanupStorageAdapter,
   SessionLifecycleState,
+  SessionStorageObjectEntry,
   StorageEntry,
 } from './types.ts';
+
+const TOP_LEVEL_PAGE_SIZE = 1000;
+const TOP_LEVEL_MAX_PAGES = 20; // Up to 20,000 top-level entries per sweep
+const SESSION_OBJECTS_PAGE_SIZE = 100;
+const SESSION_OBJECTS_MAX_PAGES = 50; // Up to 5,000 objects per session prefix
 
 export function createSupabaseCleanupClients(
   supabaseUrl: string,
@@ -64,6 +70,14 @@ export function createSupabaseCleanupClients(
       return data as SessionLifecycleState[];
     },
 
+    async getSessionIssuedUploadPaths(sessionId: string): Promise<readonly string[]> {
+      const { data, error } = await client.rpc('get_session_issued_upload_paths', {
+        p_session_id: sessionId,
+      });
+      if (error) throw new Error('Failed to query issued upload paths.');
+      return Array.isArray(data) ? (data as string[]) : [];
+    },
+
     async purgeExpiredRateLimits(batchLimit: number): Promise<number> {
       const { data, error } = await client.rpc('purge_expired_rate_limits', {
         p_batch_limit: batchLimit,
@@ -73,27 +87,71 @@ export function createSupabaseCleanupClients(
     },
   };
 
-  const storage: CleanupStorageAdapter = {
-    async listTopLevelEntries(): Promise<readonly StorageEntry[]> {
-      const { data, error } = await client.storage.from(bucketName).list('', { limit: 1000 });
-      if (error || !data) {
-        throw new Error('Failed to list top-level storage entries.');
-      }
-      return data
-        .filter((item) => item.name.length > 0)
-        .map((item) => ({
-          name: item.name,
-          isFolder: item.id === null,
-          createdAt: item.created_at ?? null,
-        }));
-    },
-
-    async listSessionObjects(sessionId: string): Promise<readonly string[]> {
-      const { data, error } = await client.storage.from(bucketName).list(sessionId, { limit: 100 });
+  async function listSessionObjectEntriesInternal(
+    sessionId: string,
+  ): Promise<readonly SessionStorageObjectEntry[]> {
+    const entries: SessionStorageObjectEntry[] = [];
+    for (let page = 0; page < SESSION_OBJECTS_MAX_PAGES; page += 1) {
+      const offset = page * SESSION_OBJECTS_PAGE_SIZE;
+      const { data, error } = await client.storage.from(bucketName).list(sessionId, {
+        limit: SESSION_OBJECTS_PAGE_SIZE,
+        offset,
+      });
       if (error || !data) {
         throw new Error('Failed to list session storage objects.');
       }
-      return data.filter((item) => item.name.length > 0).map((item) => `${sessionId}/${item.name}`);
+      for (const item of data) {
+        if (item.name.length > 0) {
+          entries.push({
+            path: `${sessionId}/${item.name}`,
+            createdAt: item.created_at ?? null,
+          });
+        }
+      }
+      if (data.length < SESSION_OBJECTS_PAGE_SIZE) {
+        break;
+      }
+    }
+    return entries;
+  }
+
+  const storage: CleanupStorageAdapter = {
+    async listTopLevelEntries(): Promise<readonly StorageEntry[]> {
+      const entries: StorageEntry[] = [];
+      for (let page = 0; page < TOP_LEVEL_MAX_PAGES; page += 1) {
+        const offset = page * TOP_LEVEL_PAGE_SIZE;
+        const { data, error } = await client.storage.from(bucketName).list('', {
+          limit: TOP_LEVEL_PAGE_SIZE,
+          offset,
+        });
+        if (error || !data) {
+          throw new Error('Failed to list top-level storage entries.');
+        }
+        for (const item of data) {
+          if (item.name.length > 0) {
+            entries.push({
+              name: item.name,
+              isFolder: item.id === null,
+              createdAt: item.created_at ?? null,
+            });
+          }
+        }
+        if (data.length < TOP_LEVEL_PAGE_SIZE) {
+          break;
+        }
+      }
+      return entries;
+    },
+
+    async listSessionObjectEntries(
+      sessionId: string,
+    ): Promise<readonly SessionStorageObjectEntry[]> {
+      return listSessionObjectEntriesInternal(sessionId);
+    },
+
+    async listSessionObjects(sessionId: string): Promise<readonly string[]> {
+      const entries = await listSessionObjectEntriesInternal(sessionId);
+      return entries.map((entry) => entry.path);
     },
 
     async removeObjects(paths: readonly string[]): Promise<void> {

@@ -17,7 +17,14 @@ export function isSafeHttpUrl(raw: string): boolean {
   }
   try {
     const parsed = new URL(trimmed);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    // Reject embedded userinfo (e.g. https://trusted.example@evil.example) to prevent spoofing.
+    if (parsed.username !== '' || parsed.password !== '') {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }

@@ -106,3 +106,12 @@ export function constantTimeEqual(a: string, b: string): boolean {
   }
   return diff === 0;
 }
+
+/**
+ * Constant-time comparison for variable-length secrets (e.g. CLEANUP_SECRET).
+ * Hashes both inputs with SHA-256 first so length mismatches cannot leak via timing.
+ */
+export async function constantTimeEqualHashed(a: string, b: string): Promise<boolean> {
+  const [hashA, hashB] = await Promise.all([sha256Hex(a), sha256Hex(b)]);
+  return constantTimeEqual(hashA, hashB);
+}

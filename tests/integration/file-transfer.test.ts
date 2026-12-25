@@ -346,6 +346,8 @@ function createHarness(options?: {
     allowedOrigins: parseAllowedOrigins('https://filedrop.example'),
     allowZipUploads: options?.allowZipUploads ?? false,
     uploadsEnabled: options?.uploadsEnabled ?? true,
+    ipHashPepper: 'test-ip-hash-pepper-at-least-32-chars-long-005',
+    trustedProxy: { trustCfConnectingIp: true },
     globalStorageCapBytes: options?.globalStorageCapBytes ?? 500 * 1024 * 1024,
     uploadRateLimitPer10m: options?.uploadRateLimitPer10m ?? 10,
     now: () => currentTime,
@@ -450,13 +452,62 @@ describe('file validation & magic-byte inspection', () => {
       ).ok,
     ).toBe(false);
 
-    const validDocx = new Uint8Array([
-      0x50,
-      0x4b,
-      0x03,
-      0x04,
-      ...new TextEncoder().encode('[Content_Types].xml word/document.xml'),
-    ]);
+    const buildMinimalZip = (entries: readonly string[]): Uint8Array => {
+      const enc = new TextEncoder();
+      const parts: Uint8Array[] = [];
+      const cdParts: Uint8Array[] = [];
+      let offset = 0;
+
+      for (const name of entries) {
+        const nameBytes = enc.encode(name);
+        const lfh = new Uint8Array(30 + nameBytes.length);
+        lfh.set([0x50, 0x4b, 0x03, 0x04], 0);
+        lfh[26] = nameBytes.length & 0xff;
+        lfh[27] = (nameBytes.length >> 8) & 0xff;
+        lfh.set(nameBytes, 30);
+        parts.push(lfh);
+
+        const cdh = new Uint8Array(46 + nameBytes.length);
+        cdh.set([0x50, 0x4b, 0x01, 0x02], 0);
+        cdh[28] = nameBytes.length & 0xff;
+        cdh[29] = (nameBytes.length >> 8) & 0xff;
+        cdh[42] = offset & 0xff;
+        cdh[43] = (offset >> 8) & 0xff;
+        cdh[44] = (offset >> 16) & 0xff;
+        cdh[45] = (offset >> 24) & 0xff;
+        cdh.set(nameBytes, 46);
+        cdParts.push(cdh);
+
+        offset += lfh.length;
+      }
+
+      const cdOffset = offset;
+      const cdSize = cdParts.reduce((sum, p) => sum + p.length, 0);
+      const eocd = new Uint8Array(22);
+      eocd.set([0x50, 0x4b, 0x05, 0x06], 0);
+      eocd[8] = entries.length & 0xff;
+      eocd[10] = entries.length & 0xff;
+      eocd[12] = cdSize & 0xff;
+      eocd[13] = (cdSize >> 8) & 0xff;
+      eocd[14] = (cdSize >> 16) & 0xff;
+      eocd[15] = (cdSize >> 24) & 0xff;
+      eocd[16] = cdOffset & 0xff;
+      eocd[17] = (cdOffset >> 8) & 0xff;
+      eocd[18] = (cdOffset >> 16) & 0xff;
+      eocd[19] = (cdOffset >> 24) & 0xff;
+
+      const all = [...parts, ...cdParts, eocd];
+      const total = all.reduce((sum, p) => sum + p.length, 0);
+      const out = new Uint8Array(total);
+      let cursor = 0;
+      for (const p of all) {
+        out.set(p, cursor);
+        cursor += p.length;
+      }
+      return out;
+    };
+
+    const validDocx = buildMinimalZip(['[Content_Types].xml', 'word/document.xml']);
     expect(
       inspectUploadedBytes(
         validDocx,

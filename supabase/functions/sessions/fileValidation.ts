@@ -1,12 +1,13 @@
 /**
  * Authoritative server-side file validation, filename sanitization, and
- * magic-byte / content inspection.
+ * magic-byte / OOXML central-directory / streaming UTF-8 inspection.
  *
  * Known limitations of signature inspection (documented in docs/SECURITY.md):
- * - Complex Office formats (DOCX, PPTX, XLSX) are ZIP archives containing XML.
- *   Checking ZIP headers plus expected entry-name prefixes (`word/`, `ppt/`, `xl/`,
- *   `[Content_Types].xml`) catches renamed executables and plain ZIPs, but does NOT
- *   perform full OOXML schema parsing, macro scanning, or zip-bomb expansion limits.
+ * - OOXML checks parse the ZIP End of Central Directory (EOCD) and central directory
+ *   entry names (bounded entry count, zero decompression) to confirm genuine
+ *   `[Content_Types].xml` and main document part entries (`word/`, `ppt/`, `xl/`).
+ *   They do NOT perform full XML schema parsing, macro scanning (`vbaProject.bin`),
+ *   or zip-bomb decompression limits.
  * - PDF signature checks (`%PDF-`) do not inspect embedded JavaScript or active content.
  * - Polyglot files (valid header + trailing payload) cannot be fully eliminated without
  *   deep format re-encoding or sandboxed antivirus scanning.
@@ -14,6 +15,9 @@
 
 export const MAX_FILE_SIZE_BYTES = 26_214_400; // 25 MiB
 export const MAX_FILENAME_LENGTH = 255;
+const UTF8_CHUNK_BYTES = 64 * 1024; // 64 KiB streaming validation chunks
+const MAX_ZIP_ENTRIES = 10_000;
+const MAX_EOCD_SEARCH_BYTES = 65_557; // 22-byte EOCD + max 65,535-byte comment
 
 const CORE_ALLOWED_EXTENSIONS: readonly string[] = [
   'pdf',
@@ -30,7 +34,7 @@ const CORE_ALLOWED_EXTENSIONS: readonly string[] = [
 ];
 
 const TEXT_EXTENSIONS: ReadonlySet<string> = new Set(['txt', 'c', 'cpp', 'h']);
-const OFFICE_MARKERS: Record<string, string> = {
+const OFFICE_REQUIRED_PREFIX: Record<string, string> = {
   docx: 'word/',
   pptx: 'ppt/',
   xlsx: 'xl/',
@@ -52,7 +56,11 @@ const EXTENSION_MIME_MAP: Record<string, readonly string[]> = {
 };
 
 const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
-const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/; // eslint-disable-line no-control-regex
+// Reject ASCII C0/DEL, C1 controls (U+0080–U+009F), and Unicode bidi/RLO overrides.
+const CONTROL_AND_BIDI_CHAR_RE =
+  /[\u0000-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069]/; // eslint-disable-line no-control-regex
+const SANITIZE_CONTROL_AND_BIDI_RE =
+  /[\u0000-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069/\\";]/g; // eslint-disable-line no-control-regex
 const PATH_SEPARATOR_RE = /[/\\]/;
 
 export interface FileValidationError {
@@ -92,9 +100,13 @@ export function getAllowedExtensions(allowZip: boolean): readonly string[] {
   return allowZip ? [...CORE_ALLOWED_EXTENSIONS, 'zip'] : CORE_ALLOWED_EXTENSIONS;
 }
 
+export function getExpectedMimesForExtension(extension: string): readonly string[] {
+  return EXTENSION_MIME_MAP[extension.toLowerCase()] ?? [];
+}
+
 /**
  * Validates and preserves safe display characters (including spaces and Unicode)
- * while rejecting path traversal, control characters, quotes, and reserved names.
+ * while rejecting path traversal, control/C1/bidi-override chars, quotes, and reserved names.
  */
 export function sanitizeAndValidateFilename(
   rawName: unknown,
@@ -121,7 +133,7 @@ export function sanitizeAndValidateFilename(
   }
 
   if (
-    CONTROL_CHAR_RE.test(rawName) ||
+    CONTROL_AND_BIDI_CHAR_RE.test(rawName) ||
     PATH_SEPARATOR_RE.test(rawName) ||
     trimmed === '.' ||
     trimmed === '..' ||
@@ -155,13 +167,10 @@ export function sanitizeAndValidateFilename(
 
 /**
  * Produces a safe filename for `Content-Disposition: attachment` download headers.
- * Preserves spaces and Unicode characters while neutralizing header injection.
+ * Preserves spaces and Unicode characters while neutralizing header injection and RLO spoofing.
  */
 export function sanitizeDownloadFilename(name: string): string {
-  const cleaned = name
-    .replace(/[\u0000-\u001F\u007F/\\";]/g, '_') // eslint-disable-line no-control-regex
-    .replace(/\.\.+/g, '.')
-    .trim();
+  const cleaned = name.replace(SANITIZE_CONTROL_AND_BIDI_RE, '_').replace(/\.\.+/g, '.').trim();
   if (!cleaned) {
     return 'file-drop-download';
   }
@@ -263,20 +272,185 @@ function hasExecutableSignature(bytes: Uint8Array): boolean {
   );
 }
 
-function containsAsciiNeedle(bytes: Uint8Array, needle: string): boolean {
-  const haystack = new TextDecoder('latin1').decode(bytes);
-  return haystack.includes(needle);
+/**
+ * Zero-allocation byte-level ASCII search over a `Uint8Array`.
+ * Avoids decoding multi-megabyte binary buffers into JS strings.
+ */
+export function containsAsciiBytes(bytes: Uint8Array, needle: string): boolean {
+  const nLen = needle.length;
+  if (nLen === 0) return true;
+  if (bytes.length < nLen) return false;
+
+  const first = needle.charCodeAt(0);
+  const lastStart = bytes.length - nLen;
+
+  for (let i = 0; i <= lastStart; i += 1) {
+    if (bytes[i] !== first) continue;
+    let matched = true;
+    for (let j = 1; j < nLen; j += 1) {
+      if (bytes[i + j] !== needle.charCodeAt(j)) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return true;
+  }
+  return false;
+}
+
+function readUint16LE(bytes: Uint8Array, offset: number): number {
+  return (bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8);
+}
+
+function readUint32LE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] ?? 0) |
+      ((bytes[offset + 1] ?? 0) << 8) |
+      ((bytes[offset + 2] ?? 0) << 16) |
+      ((bytes[offset + 3] ?? 0) << 24)) >>>
+    0
+  );
+}
+
+function matchesAsciiSlice(
+  bytes: Uint8Array,
+  start: number,
+  length: number,
+  target: string,
+  prefixOnly = false,
+): boolean {
+  if (prefixOnly) {
+    if (length < target.length) return false;
+  } else if (length !== target.length) {
+    return false;
+  }
+  for (let i = 0; i < target.length; i += 1) {
+    if (bytes[start + i] !== target.charCodeAt(i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Validates that a ZIP buffer contains a genuine central directory with
+ * `[Content_Types].xml` and at least one entry matching `requiredPrefix`
+ * (`word/`, `ppt/`, or `xl/`). Performs zero decompression and zero full-file string copies.
+ */
+export function hasValidOoxmlCentralDirectory(bytes: Uint8Array, requiredPrefix: string): boolean {
+  if (bytes.length < 22 || !startsWithBytes(bytes, [0x50, 0x4b, 0x03, 0x04])) {
+    return false;
+  }
+
+  // Locate End of Central Directory (EOCD) signature `PK\x05\x06` from the tail.
+  const minOffset = Math.max(0, bytes.length - MAX_EOCD_SEARCH_BYTES);
+  let eocdOffset = -1;
+  for (let i = bytes.length - 22; i >= minOffset; i -= 1) {
+    if (
+      bytes[i] === 0x50 &&
+      bytes[i + 1] === 0x4b &&
+      bytes[i + 2] === 0x05 &&
+      bytes[i + 3] === 0x06
+    ) {
+      const commentLen = readUint16LE(bytes, i + 20);
+      if (i + 22 + commentLen === bytes.length) {
+        eocdOffset = i;
+        break;
+      }
+    }
+  }
+  if (eocdOffset < 0) {
+    return false;
+  }
+
+  const totalEntries = readUint16LE(bytes, eocdOffset + 10);
+  const cdSize = readUint32LE(bytes, eocdOffset + 12);
+  const cdOffset = readUint32LE(bytes, eocdOffset + 16);
+
+  if (
+    totalEntries === 0 ||
+    totalEntries > MAX_ZIP_ENTRIES ||
+    cdOffset >= bytes.length ||
+    cdOffset + cdSize > eocdOffset
+  ) {
+    return false;
+  }
+
+  let hasContentTypes = false;
+  let hasOfficeDir = false;
+  let cursor = cdOffset;
+  const cdEnd = cdOffset + cdSize;
+
+  for (let entryIdx = 0; entryIdx < totalEntries; entryIdx += 1) {
+    if (cursor + 46 > cdEnd) {
+      return false;
+    }
+    // Central Directory File Header signature `PK\x01\x02`.
+    if (
+      bytes[cursor] !== 0x50 ||
+      bytes[cursor + 1] !== 0x4b ||
+      bytes[cursor + 2] !== 0x01 ||
+      bytes[cursor + 3] !== 0x02
+    ) {
+      return false;
+    }
+
+    const nameLen = readUint16LE(bytes, cursor + 28);
+    const extraLen = readUint16LE(bytes, cursor + 30);
+    const commentLen = readUint16LE(bytes, cursor + 32);
+    const nameStart = cursor + 46;
+    const nextCursor = nameStart + nameLen + extraLen + commentLen;
+    if (nextCursor > cdEnd) {
+      return false;
+    }
+
+    if (!hasContentTypes && matchesAsciiSlice(bytes, nameStart, nameLen, '[Content_Types].xml')) {
+      hasContentTypes = true;
+    }
+    if (!hasOfficeDir && matchesAsciiSlice(bytes, nameStart, nameLen, requiredPrefix, true)) {
+      hasOfficeDir = true;
+    }
+    if (hasContentTypes && hasOfficeDir) {
+      return true;
+    }
+
+    cursor = nextCursor;
+  }
+
+  return hasContentTypes && hasOfficeDir;
+}
+
+/**
+ * Validates strict UTF-8 encoding in bounded 64 KiB chunks so large text/source
+ * files never allocate a full multi-megabyte JS string copy.
+ */
+export function isValidUtf8Chunked(bytes: Uint8Array, chunkBytes: number = UTF8_CHUNK_BYTES): boolean {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  try {
+    for (let offset = 0; offset < bytes.length; offset += chunkBytes) {
+      const end = Math.min(offset + chunkBytes, bytes.length);
+      const isLast = end >= bytes.length;
+      decoder.decode(bytes.subarray(offset, end), { stream: !isLast });
+    }
+    if (bytes.length === 0) {
+      decoder.decode(new Uint8Array(0), { stream: false });
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Inspects actual stored bytes after upload to verify size, format signature,
- * and UTF-8 validity for text/source files. Never trusts client-declared values.
+ * central directory structure for OOXML, and chunked UTF-8 validity for text/source files.
  */
 export function inspectUploadedBytes(
   bytes: Uint8Array,
   filename: string,
   declaredMimeType: string,
   allowZip: boolean,
+  storedMimeType?: string | null,
 ): ContentInspectionResult {
   if (bytes.byteLength <= 0) {
     return {
@@ -314,6 +488,20 @@ export function inspectUploadedBytes(
       status: 400,
       code: 'MIME_TYPE_MISMATCH',
       message: 'Stored MIME type does not match the permitted extension.',
+    };
+  }
+
+  // Also verify actual Storage object MIME type when available (never trust DB metadata alone).
+  if (
+    typeof storedMimeType === 'string' &&
+    storedMimeType.trim().length > 0 &&
+    !expectedMimes.includes(storedMimeType.trim().toLowerCase())
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'MIME_TYPE_MISMATCH',
+      message: 'Uploaded object MIME type does not match the permitted extension.',
     };
   }
 
@@ -364,13 +552,8 @@ export function inspectUploadedBytes(
   }
 
   if (extension === 'docx' || extension === 'pptx' || extension === 'xlsx') {
-    const isZipHeader = startsWithBytes(bytes, [0x50, 0x4b, 0x03, 0x04]);
-    const marker = OFFICE_MARKERS[extension] ?? '';
-    if (
-      !isZipHeader ||
-      !containsAsciiNeedle(bytes, marker) ||
-      !containsAsciiNeedle(bytes, '[Content_Types].xml')
-    ) {
+    const requiredPrefix = OFFICE_REQUIRED_PREFIX[extension] ?? '';
+    if (!hasValidOoxmlCentralDirectory(bytes, requiredPrefix)) {
       return {
         ok: false,
         status: 400,
@@ -425,9 +608,7 @@ export function inspectUploadedBytes(
       }
     }
 
-    try {
-      new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    } catch {
+    if (!isValidUtf8Chunked(bytes)) {
       return {
         ok: false,
         status: 400,

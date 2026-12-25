@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { LockOpen } from 'lucide-react';
 import { Header } from './Header';
+import { OfflineBanner } from '../common/OfflineBanner';
 
 export interface AppShellProps {
   children: ReactNode;
@@ -30,6 +31,8 @@ export function AppShell({
       </a>
 
       <Header maxWidth={maxWidth} backTo={backTo} backLabel={backLabel} showHost={showHost} />
+
+      <OfflineBanner />
 
       <main
         id="main-content"

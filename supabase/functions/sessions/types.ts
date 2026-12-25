@@ -41,8 +41,31 @@ export interface SessionRecord {
   readonly mime_type: string | null;
   readonly text_body: string | null;
   readonly text_kind?: 'plain' | 'link' | 'code' | null;
+  readonly upload_url_count?: number;
+  readonly reserved_bytes?: number;
+  readonly issued_upload_paths?: readonly string[];
   readonly created_at: string;
   readonly expires_at: string;
+}
+
+export interface ReserveUploadSlotResult {
+  readonly ok: boolean;
+  readonly error_code:
+    | null
+    | 'INVALID_REQUEST'
+    | 'SESSION_NOT_FOUND'
+    | 'FORBIDDEN'
+    | 'SESSION_EXPIRED'
+    | 'SESSION_CANCELLED'
+    | 'SESSION_CLOSED'
+    | 'INVALID_TRANSITION'
+    | 'UPLOAD_RETRY_LIMIT_REACHED'
+    | 'STORAGE_CAP_REACHED';
+  readonly previous_file_path: string | null;
+  readonly issued_upload_paths: readonly string[];
+  readonly expires_at: string | null;
+  readonly upload_url_count: number;
+  readonly reserved_bytes: number;
 }
 
 export interface CreateSessionInput {
@@ -195,6 +218,21 @@ export interface SessionRepository {
     targetStatus: 'cancelled' | 'done' | 'uploading' | 'ready',
     payload?: TransitionPayload,
   ): Promise<TransitionResult>;
+  reserveUploadSlot?(
+    sessionId: string,
+    senderHash: string,
+    filePath: string,
+    fileName: string,
+    fileSize: number,
+    mimeType: string,
+    globalStorageCapBytes: number,
+    maxUploadUrls: number,
+  ): Promise<ReserveUploadSlotResult>;
+  releaseUploadReservation?(
+    sessionId: string,
+    senderHash: string,
+    failedPath: string,
+  ): Promise<boolean>;
   expireSessionIfOverdue(sessionId: string): Promise<SessionRecord | null>;
   markStorageDeleted(sessionId: string): Promise<boolean>;
   getActiveStorageBytes(): Promise<number>;

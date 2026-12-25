@@ -133,6 +133,7 @@ export function SendCodePage() {
           },
         );
         await uploadFileDirect(signed.upload_url, rawFile, signed.content_type, {
+          expectedSupabaseUrl: runtime.config.supabaseUrl,
           signal: controller.signal,
           onProgress: (pct) => setUploadPercent(pct),
         });
@@ -187,7 +188,7 @@ export function SendCodePage() {
           setActive(null);
           navigate(
             res.file_deleted === false
-              ? '/finished?role=receiver&deletion=pending'
+              ? '/finished?role=sender&deletion=pending'
               : '/error?type=cancelled',
           );
           return;

@@ -5,9 +5,21 @@ const DEFAULT_DEV_ORIGINS: readonly string[] = [
   'http://127.0.0.1:4173',
 ];
 
-export function parseAllowedOrigins(raw?: string | null): readonly string[] {
+export interface ParseAllowedOriginsOptions {
+  /**
+   * When `true` (explicit local development only), falls back to localhost dev origins
+   * if `ALLOWED_ORIGINS` is unset or invalid. Defaults to `false` (fail closed).
+   */
+  readonly allowDevFallback?: boolean;
+}
+
+export function parseAllowedOrigins(
+  raw?: string | null,
+  options: ParseAllowedOriginsOptions = {},
+): readonly string[] {
+  const allowDevFallback = options.allowDevFallback === true;
   if (!raw || raw.trim().length === 0) {
-    return DEFAULT_DEV_ORIGINS;
+    return allowDevFallback ? DEFAULT_DEV_ORIGINS : [];
   }
 
   const parsed: string[] = [];
@@ -24,7 +36,10 @@ export function parseAllowedOrigins(raw?: string | null): readonly string[] {
     }
   }
 
-  return parsed.length > 0 ? parsed : DEFAULT_DEV_ORIGINS;
+  if (parsed.length > 0) {
+    return parsed;
+  }
+  return allowDevFallback ? DEFAULT_DEV_ORIGINS : [];
 }
 
 export function isOriginAllowed(origin: string | null, allowedOrigins: readonly string[]): boolean {

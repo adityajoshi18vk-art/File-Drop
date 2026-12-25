@@ -248,6 +248,8 @@ function setup() {
     repository: repo,
     storage: createNoopStorage(),
     allowedOrigins,
+    ipHashPepper: 'test-ip-hash-pepper-at-least-32-chars-long-001',
+    trustedProxy: { trustCfConnectingIp: true },
     now: () => currentTime,
   });
 

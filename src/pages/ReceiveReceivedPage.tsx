@@ -21,6 +21,7 @@ import {
   cancelSession,
   getSessionStatus,
   requestDownloadUrl,
+  validateSignedStorageUrl,
   type TextKind,
 } from '../services/sessionsApi';
 import { getFileExtension } from '../utils/format';
@@ -51,8 +52,9 @@ export function ReceiveReceivedPage() {
     }
 
     let active = true;
+    const controller = new AbortController();
     void getSessionStatus(
-      { apiBaseUrl: runtime.config.apiBaseUrl },
+      { apiBaseUrl: runtime.config.apiBaseUrl, signal: controller.signal },
       storedSession.id,
       storedSession.receiverSecret,
     )
@@ -91,7 +93,7 @@ export function ReceiveReceivedPage() {
         }
       })
       .catch((error: unknown) => {
-        if (!active) return;
+        if (!active || (error instanceof DOMException && error.name === 'AbortError')) return;
         if (error instanceof ApiError) {
           setDownloadError({ code: error.code, message: error.message });
         } else {
@@ -107,6 +109,7 @@ export function ReceiveReceivedPage() {
 
     return () => {
       active = false;
+      controller.abort();
     };
   }, [navigate, runtime, storedSession]);
 
@@ -128,6 +131,13 @@ export function ReceiveReceivedPage() {
           storedSession.id,
           storedSession.receiverSecret,
         );
+        if (!validateSignedStorageUrl(result.download_url, runtime.config.supabaseUrl)) {
+          setDownloadError({
+            code: 'UNTRUSTED_DOWNLOAD_URL',
+            message: 'The download link did not match the configured storage server.',
+          });
+          return;
+        }
         const anchor = document.createElement('a');
         anchor.href = result.download_url;
         anchor.download = result.file_name;

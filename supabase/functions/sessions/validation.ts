@@ -1,6 +1,8 @@
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const OPAQUE_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 
+export const MAX_JSON_BODY_BYTES = 16 * 1024; // 16 KiB cap for metadata/auth JSON bodies
+
 export function isValidUuid(value: string): boolean {
   return UUID_RE.test(value);
 }
@@ -29,10 +31,69 @@ export function extractBearerToken(request: Request): BearerParseResult {
 }
 
 export type JsonParseResult =
-  { readonly ok: true; readonly value: unknown } | { readonly ok: false };
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly reason: 'too_large' | 'malformed' };
 
-export async function parseOptionalJson(request: Request): Promise<JsonParseResult> {
-  const raw = await request.text();
+/**
+ * Reads an optional JSON request body with a strict byte ceiling (`maxBytes`).
+ * Checks `Content-Length` up front and enforces the cap while streaming chunks
+ * so oversized payloads cannot exhaust Edge Function memory.
+ */
+export async function parseOptionalJson(
+  request: Request,
+  maxBytes: number = MAX_JSON_BODY_BYTES,
+): Promise<JsonParseResult> {
+  const contentLengthHeader = request.headers.get('content-length');
+  if (contentLengthHeader !== null && contentLengthHeader.trim().length > 0) {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      return { ok: false, reason: 'too_large' };
+    }
+  }
+
+  let rawBytes: Uint8Array;
+  if (request.body) {
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            return { ok: false, reason: 'too_large' };
+          }
+          chunks.push(value);
+        }
+      }
+    } catch {
+      return { ok: false, reason: 'malformed' };
+    }
+
+    rawBytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      rawBytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+  } else {
+    const rawText = await request.text();
+    const encoded = new TextEncoder().encode(rawText);
+    if (encoded.byteLength > maxBytes) {
+      return { ok: false, reason: 'too_large' };
+    }
+    rawBytes = encoded;
+  }
+
+  if (rawBytes.byteLength === 0) {
+    return { ok: true, value: null };
+  }
+
+  const raw = new TextDecoder('utf-8', { fatal: false }).decode(rawBytes);
   if (raw.trim().length === 0) {
     return { ok: true, value: null };
   }
@@ -41,7 +102,7 @@ export async function parseOptionalJson(request: Request): Promise<JsonParseResu
     const parsed: unknown = JSON.parse(raw);
     return { ok: true, value: parsed };
   } catch {
-    return { ok: false };
+    return { ok: false, reason: 'malformed' };
   }
 }
 
@@ -63,13 +124,18 @@ export interface ParsedRoute {
   readonly sessionId?: string;
 }
 
+const SESSIONS_PATH_RE = /^(?:\/functions\/v1)?\/sessions(?:\/(.*))?$/;
+
 export function parseSessionsRoute(method: string, pathname: string): ParsedRoute {
   const normalized = pathname.replace(/\/+$/g, '') || '/';
-  const marker = '/sessions';
-  const idx = normalized.indexOf(marker);
-  const subPath = idx >= 0 ? normalized.slice(idx + marker.length) : normalized;
+  const match = SESSIONS_PATH_RE.exec(normalized);
+  if (!match) {
+    return { kind: 'not_found' };
+  }
 
-  if (subPath === '' || subPath === '/') {
+  const subPath = match[1] ?? '';
+
+  if (subPath === '') {
     if (method === 'POST') return { kind: 'create' };
     return { kind: 'method_not_allowed' };
   }

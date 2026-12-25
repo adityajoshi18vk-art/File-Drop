@@ -527,6 +527,32 @@ export async function requestUploadUrl(
   };
 }
 
+export function validateSignedStorageUrl(rawUrl: string, expectedSupabaseUrl: string): boolean {
+  let target: URL;
+  let expected: URL;
+  try {
+    target = new URL(rawUrl);
+    expected = new URL(expectedSupabaseUrl);
+  } catch {
+    return false;
+  }
+
+  if (target.username !== '' || target.password !== '') {
+    return false;
+  }
+
+  const isLocalExpected =
+    expected.hostname === '127.0.0.1' || expected.hostname === 'localhost';
+  if (!isLocalExpected && target.protocol !== 'https:') {
+    return false;
+  }
+  if (target.protocol !== 'https:' && target.protocol !== 'http:') {
+    return false;
+  }
+
+  return target.origin === expected.origin;
+}
+
 /**
  * Uploads the file directly to private Storage via a signed upload URL using XHR
  * to report real byte-level upload progress. Never sends File Drop secrets to Storage.
@@ -536,10 +562,24 @@ export function uploadFileDirect(
   file: File,
   contentType: string,
   options?: {
+    expectedSupabaseUrl?: string;
     onProgress?: (percent: number) => void;
     signal?: AbortSignal;
   },
 ): Promise<void> {
+  if (
+    options?.expectedSupabaseUrl &&
+    !validateSignedStorageUrl(uploadUrl, options.expectedSupabaseUrl)
+  ) {
+    return Promise.reject(
+      new ApiError(
+        'UNTRUSTED_UPLOAD_URL',
+        'The upload link did not match the configured storage server.',
+        400,
+      ),
+    );
+  }
+
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
 

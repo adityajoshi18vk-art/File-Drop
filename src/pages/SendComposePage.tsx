@@ -280,6 +280,7 @@ export function SendComposePage() {
       );
 
       await uploadFileDirect(signed.upload_url, rawFile, signed.content_type, {
+        expectedSupabaseUrl: runtime.config.supabaseUrl,
         signal: controller.signal,
         onProgress: (pct) => setUploadPercent(pct),
       });

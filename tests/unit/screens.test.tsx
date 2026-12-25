@@ -47,13 +47,13 @@ describe('File Drop screens', () => {
     ).toBeInTheDocument();
   });
 
-  it('renders Received (PC) without faking downloads and confirms Done', () => {
+  it('renders Received (PC) without faking downloads and confirms Done', async () => {
     renderAt('/receive/received', <ReceiveReceivedPage />);
     expect(screen.getByText('cpp-practical-04-questions.pdf')).toBeInTheDocument();
     expect(screen.getByText('Only open files you expect')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Download file' }));
-    expect(screen.getByRole('alert')).toHaveTextContent('BACKEND_NOT_CONNECTED');
+    expect(await screen.findByRole('alert')).toHaveTextContent('BACKEND_NOT_CONNECTED');
 
     fireEvent.click(screen.getByRole('button', { name: 'Done and delete' }));
     expect(screen.getByRole('alertdialog')).toHaveTextContent('Close session and delete file?');

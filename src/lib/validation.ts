@@ -42,7 +42,8 @@ const BLOCKED_MIME_TYPES: readonly string[] = [
 ];
 
 const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
-const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/; // eslint-disable-line no-control-regex
+// Reject ASCII C0/DEL, C1 controls (U+0080–U+009F), and Unicode bidi/RLO overrides.
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069]/; // eslint-disable-line no-control-regex
 const PATH_SEPARATOR_RE = /[/\\]/;
 
 export type ValidationErrorCode =

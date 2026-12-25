@@ -1,6 +1,6 @@
 export interface ClaimedSession {
   readonly id: string;
-  readonly file_path: string;
+  readonly file_path: string | null;
   readonly status: 'done' | 'expired' | 'cancelled';
 }
 
@@ -24,6 +24,11 @@ export interface StorageEntry {
   readonly createdAt: string | null;
 }
 
+export interface SessionStorageObjectEntry {
+  readonly path: string;
+  readonly createdAt: string | null;
+}
+
 export interface CleanupRepository {
   expireOverdueSessions(batchLimit: number): Promise<number>;
   claimSessionsForCleanup(
@@ -32,12 +37,14 @@ export interface CleanupRepository {
   ): Promise<readonly ClaimedSession[]>;
   markSessionStorageDeleted(sessionId: string): Promise<boolean>;
   getSessionLifecycleStates(ids: readonly string[]): Promise<readonly SessionLifecycleState[]>;
+  getSessionIssuedUploadPaths?(sessionId: string): Promise<readonly string[]>;
   purgeExpiredRateLimits(batchLimit: number): Promise<number>;
 }
 
 export interface CleanupStorageAdapter {
   listTopLevelEntries(): Promise<readonly StorageEntry[]>;
   listSessionObjects(sessionId: string): Promise<readonly string[]>;
+  listSessionObjectEntries?(sessionId: string): Promise<readonly SessionStorageObjectEntry[]>;
   removeObjects(paths: readonly string[]): Promise<void>;
 }
 

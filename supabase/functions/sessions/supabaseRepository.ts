@@ -7,6 +7,7 @@ import {
   type DecideClaimResult,
   type JoinSessionResult,
   type RateLimitResult,
+  type ReserveUploadSlotResult,
   type SessionRecord,
   type SessionRepository,
   type SessionRole,
@@ -52,7 +53,7 @@ function createAdminClient(supabaseUrl: string, serverKey: string): SupabaseClie
 }
 
 const SESSION_SELECT_COLUMNS =
-  'id, flow_type, receiver_hash, join_hash, sender_hash, code_hash, claim_receiver_hash, claim_expires_at, code_issued_at, match_number, status, file_path, file_name, file_size, mime_type, text_body, text_kind, created_at, expires_at';
+  'id, flow_type, receiver_hash, join_hash, sender_hash, code_hash, claim_receiver_hash, claim_expires_at, code_issued_at, match_number, status, file_path, file_name, file_size, mime_type, text_body, text_kind, upload_url_count, reserved_bytes, issued_upload_paths, created_at, expires_at';
 
 export function createSupabaseRepository(
   supabaseUrl: string,
@@ -230,6 +231,50 @@ export function createSupabaseRepository(
       return data[0] as TransitionResult;
     },
 
+    async reserveUploadSlot(
+      sessionId: string,
+      senderHash: string,
+      filePath: string,
+      fileName: string,
+      fileSize: number,
+      mimeType: string,
+      globalStorageCapBytes: number,
+      maxUploadUrls: number,
+    ): Promise<ReserveUploadSlotResult> {
+      const { data, error } = await client.rpc('reserve_upload_slot', {
+        p_session_id: sessionId,
+        p_sender_hash: senderHash,
+        p_file_path: filePath,
+        p_file_name: fileName,
+        p_file_size: fileSize,
+        p_mime_type: mimeType,
+        p_global_storage_cap_bytes: globalStorageCapBytes,
+        p_max_upload_urls: maxUploadUrls,
+      });
+
+      if (error || !Array.isArray(data) || data.length === 0) {
+        throw new Error('Database reserve upload slot RPC failed.');
+      }
+
+      return data[0] as ReserveUploadSlotResult;
+    },
+
+    async releaseUploadReservation(
+      sessionId: string,
+      senderHash: string,
+      failedPath: string,
+    ): Promise<boolean> {
+      const { data, error } = await client.rpc('release_upload_reservation', {
+        p_session_id: sessionId,
+        p_sender_hash: senderHash,
+        p_failed_path: failedPath,
+      });
+      if (error) {
+        throw new Error('Database release upload reservation RPC failed.');
+      }
+      return Boolean(data);
+    },
+
     async expireSessionIfOverdue(sessionId: string): Promise<SessionRecord | null> {
       const { data, error } = await client
         .from('sessions')
@@ -388,13 +433,30 @@ export function createSupabaseStorageAdapter(
     },
 
     async listSessionObjects(sessionId: string): Promise<readonly string[]> {
-      const { data, error } = await client.storage.from(bucketName).list(sessionId, {
-        limit: 100,
-      });
-      if (error || !data) {
-        return [];
+      const pageSize = 100;
+      const maxPages = 50;
+      const paths: string[] = [];
+
+      for (let page = 0; page < maxPages; page += 1) {
+        const offset = page * pageSize;
+        const { data, error } = await client.storage.from(bucketName).list(sessionId, {
+          limit: pageSize,
+          offset,
+        });
+        if (error || !data) {
+          throw new Error('Could not list session storage objects.');
+        }
+        for (const item of data) {
+          if (item.name.length > 0) {
+            paths.push(`${sessionId}/${item.name}`);
+          }
+        }
+        if (data.length < pageSize) {
+          break;
+        }
       }
-      return data.filter((item) => item.name.length > 0).map((item) => `${sessionId}/${item.name}`);
+
+      return paths;
     },
   };
 }

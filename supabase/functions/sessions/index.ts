@@ -18,7 +18,10 @@ if (!supabaseUrl) {
 
 const serverApiKey = resolveServerApiKey((name) => Deno.env.get(name));
 const bucketName = Deno.env.get('STORAGE_BUCKET') ?? 'file-drop-private';
-const allowedOrigins = parseAllowedOrigins(Deno.env.get('ALLOWED_ORIGINS'));
+const isDevelopment = (Deno.env.get('ENVIRONMENT') ?? 'production').toLowerCase() === 'development';
+const allowedOrigins = parseAllowedOrigins(Deno.env.get('ALLOWED_ORIGINS'), {
+  allowDevFallback: isDevelopment,
+});
 const uploadsEnabled = (Deno.env.get('UPLOADS_ENABLED') ?? 'true').toLowerCase() !== 'false';
 const allowZipUploads = (Deno.env.get('ALLOW_ZIP_UPLOADS') ?? 'false').toLowerCase() === 'true';
 
@@ -34,6 +37,7 @@ const handleRequest = createSessionsHandler({
   globalStorageCapBytes: readPositiveIntEnv('GLOBAL_STORAGE_CAP_BYTES', 500 * 1024 * 1024),
   globalDailyUploadCap: readPositiveIntEnv('GLOBAL_DAILY_UPLOAD_CAP', 500),
   maxActiveSessions: readPositiveIntEnv('MAX_ACTIVE_SESSIONS', 500),
+  maxUploadUrlsPerSession: Math.min(3, readPositiveIntEnv('MAX_UPLOAD_URLS_PER_SESSION', 3)),
   sessionCreateRateLimitPer10m: readPositiveIntEnv('RATE_LIMIT_SESSIONS_PER_10M', 10),
   joinRateLimitPer10m: readPositiveIntEnv('RATE_LIMIT_JOINS_PER_10M', 20),
   statusIpRateLimitPer10m: readPositiveIntEnv('RATE_LIMIT_STATUS_PER_10M', 600),
@@ -49,6 +53,7 @@ const handleRequest = createSessionsHandler({
   codeHmacKey: Deno.env.get('CODE_HMAC_KEY') ?? '',
   ipHashPepper: Deno.env.get('IP_HASH_PEPPER') ?? '',
   trustedProxy: {
+    trustCfConnectingIp: (Deno.env.get('TRUST_CF_CONNECTING_IP') ?? 'false').toLowerCase() === 'true',
     trustXRealIp: (Deno.env.get('TRUST_X_REAL_IP') ?? 'false').toLowerCase() === 'true',
     trustXForwardedFor: (Deno.env.get('TRUST_PROXY_XFF') ?? 'false').toLowerCase() === 'true',
     trustedProxyHops: readPositiveIntEnv('TRUSTED_PROXY_HOPS', 1),

@@ -390,6 +390,8 @@ function createCodeHarness(options?: {
     storage,
     allowedOrigins: parseAllowedOrigins('https://filedrop.example'),
     codeHmacKey: options && 'codeHmacKey' in options ? options.codeHmacKey : VALID_HMAC_KEY,
+    ipHashPepper: 'test-ip-hash-pepper-at-least-32-chars-long-003',
+    trustedProxy: { trustCfConnectingIp: true },
     codeAttemptsRateLimitPer10m: options?.codeAttemptsRateLimitPer10m ?? 10,
     now: () => now,
   });

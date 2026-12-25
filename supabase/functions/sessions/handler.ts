@@ -36,6 +36,8 @@ const DOWNLOAD_URL_TTL_SECONDS = 60;
 const DEFAULT_GLOBAL_STORAGE_CAP_BYTES = 500 * 1024 * 1024; // 500 MiB
 const DEFAULT_GLOBAL_DAILY_UPLOAD_CAP = 500;
 const DEFAULT_MAX_ACTIVE_SESSIONS = 500;
+const DEFAULT_MAX_UPLOAD_URLS_PER_SESSION = 3;
+const MIN_IP_HASH_PEPPER_LENGTH = 32;
 const DEFAULT_SESSION_CREATE_RATE_LIMIT = 10;
 const DEFAULT_JOIN_RATE_LIMIT = 20;
 const DEFAULT_STATUS_IP_RATE_LIMIT = 600;
@@ -64,6 +66,7 @@ export interface SessionsHandlerConfig {
   readonly globalStorageCapBytes?: number;
   readonly globalDailyUploadCap?: number;
   readonly maxActiveSessions?: number;
+  readonly maxUploadUrlsPerSession?: number;
   readonly sessionCreateRateLimitPer10m?: number;
   readonly joinRateLimitPer10m?: number;
   readonly statusIpRateLimitPer10m?: number;
@@ -176,6 +179,10 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
   const globalStorageCapBytes = config.globalStorageCapBytes ?? DEFAULT_GLOBAL_STORAGE_CAP_BYTES;
   const globalDailyUploadCap = config.globalDailyUploadCap ?? DEFAULT_GLOBAL_DAILY_UPLOAD_CAP;
   const maxActiveSessions = config.maxActiveSessions ?? DEFAULT_MAX_ACTIVE_SESSIONS;
+  const maxUploadUrlsPerSession = Math.max(
+    1,
+    Math.min(3, config.maxUploadUrlsPerSession ?? DEFAULT_MAX_UPLOAD_URLS_PER_SESSION),
+  );
   const sessionCreateRateLimit =
     config.sessionCreateRateLimitPer10m ?? DEFAULT_SESSION_CREATE_RATE_LIMIT;
   const joinRateLimit = config.joinRateLimitPer10m ?? DEFAULT_JOIN_RATE_LIMIT;
@@ -193,7 +200,8 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
     config.globalCodeClaimsPer10m ?? DEFAULT_GLOBAL_CODE_CLAIMS_RATE_LIMIT;
   const approveRateLimit = config.approveRateLimitPer10m ?? DEFAULT_APPROVE_RATE_LIMIT;
   const codeHmacKey = config.codeHmacKey?.trim() ?? '';
-  const ipHashPepper = config.ipHashPepper ?? '';
+  const ipHashPepper = config.ipHashPepper?.trim() ?? '';
+  const isIpPepperConfigured = ipHashPepper.length >= MIN_IP_HASH_PEPPER_LENGTH;
 
   function isCodeFlowConfigured(): boolean {
     return (
@@ -326,12 +334,30 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
         );
       }
 
+      // Fail closed if IP_HASH_PEPPER is missing or too short so raw IPs are never unsalted-hashed.
+      if (!isIpPepperConfigured) {
+        return errorResponse(
+          503,
+          'SERVICE_UNAVAILABLE',
+          'Rate limiting security configuration is incomplete.',
+          corsOrigin,
+        );
+      }
+
       // -----------------------------------------------------------------------
       // POST /sessions
       // -----------------------------------------------------------------------
       if (route.kind === 'create') {
         const parsedBody = await parseOptionalJson(request);
         if (!parsedBody.ok) {
+          if (parsedBody.reason === 'too_large') {
+            return errorResponse(
+              413,
+              'PAYLOAD_TOO_LARGE',
+              'Request body exceeds the maximum allowed size.',
+              corsOrigin,
+            );
+          }
           return errorResponse(
             400,
             'MALFORMED_JSON',
@@ -488,7 +514,23 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
         if (globalLimited) return globalLimited;
 
         const parsedBody = await parseOptionalJson(request);
-        if (!parsedBody.ok || typeof parsedBody.value !== 'object' || parsedBody.value === null) {
+        if (!parsedBody.ok) {
+          if (parsedBody.reason === 'too_large') {
+            return errorResponse(
+              413,
+              'PAYLOAD_TOO_LARGE',
+              'Request body exceeds the maximum allowed size.',
+              corsOrigin,
+            );
+          }
+          return errorResponse(
+            404,
+            'INVALID_OR_EXPIRED_CODE',
+            'This code is invalid, expired, or already used.',
+            corsOrigin,
+          );
+        }
+        if (typeof parsedBody.value !== 'object' || parsedBody.value === null) {
           return errorResponse(
             404,
             'INVALID_OR_EXPIRED_CODE',
@@ -568,6 +610,14 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
 
         const parsedBody = await parseOptionalJson(request);
         if (!parsedBody.ok) {
+          if (parsedBody.reason === 'too_large') {
+            return errorResponse(
+              413,
+              'PAYLOAD_TOO_LARGE',
+              'Request body exceeds the maximum allowed size.',
+              corsOrigin,
+            );
+          }
           return errorResponse(
             400,
             'MALFORMED_JSON',
@@ -642,6 +692,80 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
       }
 
       // -----------------------------------------------------------------------
+      // Pre-lookup per-IP rate limiting (prevents unauthenticated DB read floods)
+      // -----------------------------------------------------------------------
+      const ipHash = await getIpHash(request);
+      let preLookupLimit: Response | null = null;
+      switch (route.kind) {
+        case 'status':
+          preLookupLimit = await enforceRateLimit(
+            `status_ip:${ipHash}`,
+            statusIpRateLimit,
+            RATE_LIMIT_WINDOW_SECONDS,
+            'Too many status requests. Slow down and try again shortly.',
+            corsOrigin,
+          );
+          break;
+        case 'text':
+          preLookupLimit = await enforceRateLimit(
+            `text:${ipHash}`,
+            textRateLimit,
+            RATE_LIMIT_WINDOW_SECONDS,
+            'Too many text submissions. Wait a few minutes and try again.',
+            corsOrigin,
+          );
+          break;
+        case 'approve':
+          preLookupLimit = await enforceRateLimit(
+            `approve:${ipHash}`,
+            approveRateLimit,
+            RATE_LIMIT_WINDOW_SECONDS,
+            'Too many approval requests. Wait a moment and try again.',
+            corsOrigin,
+          );
+          break;
+        case 'upload_url':
+          preLookupLimit = await enforceRateLimit(
+            `upload:${ipHash}`,
+            uploadRateLimitPer10m,
+            RATE_LIMIT_WINDOW_SECONDS,
+            'Too many upload requests. Wait a few minutes and try again.',
+            corsOrigin,
+          );
+          break;
+        case 'complete':
+          preLookupLimit = await enforceRateLimit(
+            `complete:${ipHash}`,
+            completeRateLimit,
+            RATE_LIMIT_WINDOW_SECONDS,
+            'Too many upload completion requests. Wait a few minutes and try again.',
+            corsOrigin,
+          );
+          break;
+        case 'download_url':
+          preLookupLimit = await enforceRateLimit(
+            `download:${ipHash}`,
+            downloadRateLimit,
+            RATE_LIMIT_WINDOW_SECONDS,
+            'Too many download link requests. Wait a few minutes and try again.',
+            corsOrigin,
+          );
+          break;
+        case 'cancel':
+          preLookupLimit = await enforceRateLimit(
+            `cancel:${ipHash}`,
+            cancelRateLimit,
+            RATE_LIMIT_WINDOW_SECONDS,
+            'Too many cancel requests. Wait a few minutes and try again.',
+            corsOrigin,
+          );
+          break;
+        default:
+          break;
+      }
+      if (preLookupLimit) return preLookupLimit;
+
+      // -----------------------------------------------------------------------
       // Shared authentication for session-scoped endpoints
       // -----------------------------------------------------------------------
       const bearer = extractBearerToken(request);
@@ -669,15 +793,14 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
       // Pending claimant may ONLY read GET /sessions/:id in awaiting_approval state
       // with zero access to filename, size, text_body, or download-url.
       if (pendingClaimant && route.kind === 'status') {
-        const ipHash = await getIpHash(request);
-        const ipLimited = await enforceRateLimit(
-          `status_ip:${ipHash}`,
-          statusIpRateLimit,
+        const sessionLimited = await enforceRateLimit(
+          `status_session:${sessionId}`,
+          statusSessionRateLimit,
           RATE_LIMIT_WINDOW_SECONDS,
-          'Too many status requests. Slow down and try again shortly.',
+          'Too many status checks for this session. Slow down and try again.',
           corsOrigin,
         );
-        if (ipLimited) return ipLimited;
+        if (sessionLimited) return sessionLimited;
 
         const now = nowFn();
         const expired =
@@ -734,16 +857,6 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
       // GET /sessions/:id
       // -----------------------------------------------------------------------
       if (route.kind === 'status') {
-        const ipHash = await getIpHash(request);
-        const ipLimited = await enforceRateLimit(
-          `status_ip:${ipHash}`,
-          statusIpRateLimit,
-          RATE_LIMIT_WINDOW_SECONDS,
-          'Too many status requests. Slow down and try again shortly.',
-          corsOrigin,
-        );
-        if (ipLimited) return ipLimited;
-
         const sessionLimited = await enforceRateLimit(
           `status_session:${sessionId}`,
           statusSessionRateLimit,
@@ -771,16 +884,6 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
       // POST /sessions/:id/text (sender only — plain text, http/https link, or code)
       // -----------------------------------------------------------------------
       if (route.kind === 'text') {
-        const ipHash = await getIpHash(request);
-        const limited = await enforceRateLimit(
-          `text:${ipHash}`,
-          textRateLimit,
-          RATE_LIMIT_WINDOW_SECONDS,
-          'Too many text submissions. Wait a few minutes and try again.',
-          corsOrigin,
-        );
-        if (limited) return limited;
-
         if (role !== 'sender') {
           return errorResponse(
             403,
@@ -817,6 +920,38 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
         }
 
         if (session.status === 'ready') {
+          if (
+            session.flow_type === 'code' &&
+            !session.code_hash &&
+            !session.receiver_hash &&
+            session.text_body !== null
+          ) {
+            const issued = await issueCollectionCodeWithRetry(sessionId, secretHash, now);
+            if (!issued.ok) {
+              const errPayload = (await issued.response.json()) as {
+                error: string;
+                message: string;
+              };
+              return errorResponse(
+                issued.response.status,
+                errPayload.error,
+                errPayload.message,
+                corsOrigin,
+              );
+            }
+            return jsonResponse(
+              200,
+              {
+                id: sessionId,
+                status: 'ready',
+                text_kind: session.text_kind ?? 'plain',
+                char_count: [...session.text_body].length,
+                collection_code: issued.code,
+                expires_at: issued.expiresAt,
+              },
+              corsOrigin,
+            );
+          }
           return errorResponse(
             409,
             'SESSION_ALREADY_READY',
@@ -917,10 +1052,14 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
         if (session.flow_type === 'code') {
           const issued = await issueCollectionCodeWithRetry(sessionId, secretHash, now);
           if (!issued.ok) {
+            const errPayload = (await issued.response.json()) as {
+              error: string;
+              message: string;
+            };
             return errorResponse(
               issued.response.status,
-              ((await issued.response.json()) as { error: string; message: string }).error,
-              'Could not generate a unique collection code right now. Try again.',
+              errPayload.error,
+              errPayload.message,
               corsOrigin,
             );
           }
@@ -955,16 +1094,6 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
           );
         }
 
-        const ipHash = await getIpHash(request);
-        const limited = await enforceRateLimit(
-          `approve:${ipHash}`,
-          approveRateLimit,
-          RATE_LIMIT_WINDOW_SECONDS,
-          'Too many approval requests. Wait a moment and try again.',
-          corsOrigin,
-        );
-        if (limited) return limited;
-
         if (role !== 'sender' || session.flow_type !== 'code') {
           return errorResponse(
             403,
@@ -975,7 +1104,23 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
         }
 
         const parsedBody = await parseOptionalJson(request);
-        if (!parsedBody.ok || typeof parsedBody.value !== 'object' || parsedBody.value === null) {
+        if (!parsedBody.ok) {
+          if (parsedBody.reason === 'too_large') {
+            return errorResponse(
+              413,
+              'PAYLOAD_TOO_LARGE',
+              'Request body exceeds the maximum allowed size.',
+              corsOrigin,
+            );
+          }
+          return errorResponse(
+            400,
+            'MALFORMED_JSON',
+            'Request body must contain decision: "approve" or "reject".',
+            corsOrigin,
+          );
+        }
+        if (typeof parsedBody.value !== 'object' || parsedBody.value === null) {
           return errorResponse(
             400,
             'MALFORMED_JSON',
@@ -999,12 +1144,15 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
           if (result.error_code === 'CLAIM_EXPIRED') {
             let fileDeleted = false;
             try {
-              await purgeSessionStorageObjects(config.storage, sessionId, [
+              const purge = await purgeSessionStorageObjects(config.storage, sessionId, [
                 result.previous_file_path,
                 session.file_path,
+                ...(session.issued_upload_paths ?? []),
               ]);
-              await config.repository.markStorageDeleted(sessionId);
-              fileDeleted = true;
+              if (purge.listSucceeded) {
+                await config.repository.markStorageDeleted(sessionId);
+                fileDeleted = true;
+              }
             } catch {
               fileDeleted = false;
             }
@@ -1041,12 +1189,15 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
         if (decision === 'reject') {
           let fileDeleted = false;
           try {
-            await purgeSessionStorageObjects(config.storage, sessionId, [
+            const purge = await purgeSessionStorageObjects(config.storage, sessionId, [
               result.previous_file_path,
               session.file_path,
+              ...(session.issued_upload_paths ?? []),
             ]);
-            await config.repository.markStorageDeleted(sessionId);
-            fileDeleted = true;
+            if (purge.listSucceeded) {
+              await config.repository.markStorageDeleted(sessionId);
+              fileDeleted = true;
+            }
           } catch {
             fileDeleted = false;
           }
@@ -1108,7 +1259,10 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
           new Date(session.expires_at).getTime() <= now.getTime()
         ) {
           await config.repository.expireSessionIfOverdue(sessionId);
-          await purgeSessionStorageObjects(config.storage, sessionId, [session.file_path]);
+          await purgeSessionStorageObjects(config.storage, sessionId, [
+            session.file_path,
+            ...(session.issued_upload_paths ?? []),
+          ]);
           return errorResponse(
             410,
             'SESSION_EXPIRED',
@@ -1127,7 +1281,23 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
         }
 
         const parsedBody = await parseOptionalJson(request);
-        if (!parsedBody.ok || typeof parsedBody.value !== 'object' || parsedBody.value === null) {
+        if (!parsedBody.ok) {
+          if (parsedBody.reason === 'too_large') {
+            return errorResponse(
+              413,
+              'PAYLOAD_TOO_LARGE',
+              'Request body exceeds the maximum allowed size.',
+              corsOrigin,
+            );
+          }
+          return errorResponse(
+            400,
+            'MALFORMED_JSON',
+            'Request body must be a JSON object with file metadata.',
+            corsOrigin,
+          );
+        }
+        if (typeof parsedBody.value !== 'object' || parsedBody.value === null) {
           return errorResponse(
             400,
             'MALFORMED_JSON',
@@ -1147,17 +1317,6 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
           return errorResponse(meta.status, meta.code, meta.message, corsOrigin);
         }
 
-        // Enforce per-IP upload rate limit and global daily upload cap (never raw IP).
-        const ipHash = await getIpHash(request);
-        const ipLimited = await enforceRateLimit(
-          `upload:${ipHash}`,
-          uploadRateLimitPer10m,
-          RATE_LIMIT_WINDOW_SECONDS,
-          'Too many upload requests. Wait a few minutes and try again.',
-          corsOrigin,
-        );
-        if (ipLimited) return ipLimited;
-
         const dailyLimited = await enforceRateLimit(
           'global:daily_uploads',
           globalDailyUploadCap,
@@ -1167,61 +1326,138 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
         );
         if (dailyLimited) return dailyLimited;
 
-        // Enforce global storage cap.
-        const currentBytes = await config.repository.getActiveStorageBytes();
-        const existingBytes = session.status === 'uploading' ? (session.file_size ?? 0) : 0;
-        if (currentBytes - existingBytes + meta.fileSize > globalStorageCapBytes) {
-          return errorResponse(
-            507,
-            'STORAGE_CAP_REACHED',
-            'File Drop storage is temporarily full. Try again in a few minutes.',
-            corsOrigin,
-          );
-        }
-
         const randomObjectKey = `${sessionId}/${crypto.randomUUID()}`;
-        const transition = await config.repository.transitionSession(
-          sessionId,
-          'sender',
-          secretHash,
-          'uploading',
-          {
-            file_path: randomObjectKey,
-            file_name: meta.sanitizedName,
-            file_size: meta.fileSize,
-            mime_type: meta.canonicalMimeType,
-          },
-        );
+        let previousFilePath: string | null = session.file_path;
 
-        if (!transition.ok) {
-          if (transition.error_code === 'SESSION_EXPIRED') {
-            return errorResponse(410, 'SESSION_EXPIRED', 'This session has expired.', corsOrigin);
-          }
-          if (transition.error_code === 'SESSION_CANCELLED') {
+        if (typeof config.repository.reserveUploadSlot === 'function') {
+          const reservation = await config.repository.reserveUploadSlot(
+            sessionId,
+            secretHash,
+            randomObjectKey,
+            meta.sanitizedName,
+            meta.fileSize,
+            meta.canonicalMimeType,
+            globalStorageCapBytes,
+            maxUploadUrlsPerSession,
+          );
+
+          if (!reservation.ok) {
+            if (reservation.error_code === 'UPLOAD_RETRY_LIMIT_REACHED') {
+              return errorResponse(
+                429,
+                'UPLOAD_RETRY_LIMIT_REACHED',
+                'Too many upload attempts for this session. Start a new session.',
+                corsOrigin,
+              );
+            }
+            if (reservation.error_code === 'STORAGE_CAP_REACHED') {
+              return errorResponse(
+                507,
+                'STORAGE_CAP_REACHED',
+                'File Drop storage is temporarily full. Try again in a few minutes.',
+                corsOrigin,
+              );
+            }
+            if (reservation.error_code === 'SESSION_EXPIRED') {
+              return errorResponse(410, 'SESSION_EXPIRED', 'This session has expired.', corsOrigin);
+            }
+            if (reservation.error_code === 'SESSION_CANCELLED') {
+              return errorResponse(
+                409,
+                'SESSION_CANCELLED',
+                'This session was cancelled.',
+                corsOrigin,
+              );
+            }
             return errorResponse(
               409,
-              'SESSION_CANCELLED',
-              'This session was cancelled.',
+              'INVALID_TRANSITION',
+              'This session cannot accept an upload right now.',
               corsOrigin,
             );
           }
+
+          previousFilePath = reservation.previous_file_path;
+        } else {
+          // Enforce worst-case 25 MiB reservation and per-session URL cap even in fallback mode.
+          if ((session.upload_url_count ?? 0) >= maxUploadUrlsPerSession) {
+            return errorResponse(
+              429,
+              'UPLOAD_RETRY_LIMIT_REACHED',
+              'Too many upload attempts for this session. Start a new session.',
+              corsOrigin,
+            );
+          }
+          const currentBytes = await config.repository.getActiveStorageBytes();
+          if (currentBytes + MAX_FILE_SIZE_BYTES > globalStorageCapBytes) {
+            return errorResponse(
+              507,
+              'STORAGE_CAP_REACHED',
+              'File Drop storage is temporarily full. Try again in a few minutes.',
+              corsOrigin,
+            );
+          }
+
+          const transition = await config.repository.transitionSession(
+            sessionId,
+            'sender',
+            secretHash,
+            'uploading',
+            {
+              file_path: randomObjectKey,
+              file_name: meta.sanitizedName,
+              file_size: meta.fileSize,
+              mime_type: meta.canonicalMimeType,
+            },
+          );
+
+          if (!transition.ok) {
+            if (transition.error_code === 'SESSION_EXPIRED') {
+              return errorResponse(410, 'SESSION_EXPIRED', 'This session has expired.', corsOrigin);
+            }
+            if (transition.error_code === 'SESSION_CANCELLED') {
+              return errorResponse(
+                409,
+                'SESSION_CANCELLED',
+                'This session was cancelled.',
+                corsOrigin,
+              );
+            }
+            return errorResponse(
+              409,
+              'INVALID_TRANSITION',
+              'This session cannot accept an upload right now.',
+              corsOrigin,
+            );
+          }
+
+          previousFilePath = transition.previous_file_path;
+        }
+
+        // Best-effort removal of any superseded object path already uploaded before this retry.
+        if (previousFilePath && previousFilePath !== randomObjectKey) {
+          await config.storage.removeObjects([previousFilePath]).catch(() => undefined);
+        }
+
+        let signedUpload;
+        try {
+          signedUpload = await config.storage.createSignedUploadUrl(
+            randomObjectKey,
+            meta.canonicalMimeType,
+          );
+        } catch {
+          if (typeof config.repository.releaseUploadReservation === 'function') {
+            await config.repository
+              .releaseUploadReservation(sessionId, secretHash, randomObjectKey)
+              .catch(() => undefined);
+          }
           return errorResponse(
-            409,
-            'INVALID_TRANSITION',
-            'This session cannot accept an upload right now.',
+            500,
+            'INTERNAL_ERROR',
+            'Could not prepare an upload link right now. Try again.',
             corsOrigin,
           );
         }
-
-        // Remove any previous object path replaced during a retry.
-        if (transition.previous_file_path && transition.previous_file_path !== randomObjectKey) {
-          await config.storage.removeObjects([transition.previous_file_path]);
-        }
-
-        const signedUpload = await config.storage.createSignedUploadUrl(
-          randomObjectKey,
-          meta.canonicalMimeType,
-        );
 
         return jsonResponse(
           200,
@@ -1239,16 +1475,6 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
       // POST /sessions/:id/complete (sender only)
       // -----------------------------------------------------------------------
       if (route.kind === 'complete') {
-        const ipHash = await getIpHash(request);
-        const limited = await enforceRateLimit(
-          `complete:${ipHash}`,
-          completeRateLimit,
-          RATE_LIMIT_WINDOW_SECONDS,
-          'Too many upload completion requests. Wait a few minutes and try again.',
-          corsOrigin,
-        );
-        if (limited) return limited;
-
         if (role !== 'sender') {
           return errorResponse(
             403,
@@ -1259,6 +1485,53 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
         }
 
         if (session.status === 'ready') {
+          if (
+            session.flow_type === 'code' &&
+            !session.code_hash &&
+            !session.receiver_hash &&
+            session.file_name !== null &&
+            session.file_size !== null &&
+            session.mime_type !== null
+          ) {
+            if (new Date(session.expires_at).getTime() <= now.getTime()) {
+              await config.repository.expireSessionIfOverdue(sessionId);
+              await purgeSessionStorageObjects(config.storage, sessionId, [session.file_path]);
+              return errorResponse(
+                410,
+                'SESSION_EXPIRED',
+                'This session has expired. The uploaded file was removed.',
+                corsOrigin,
+              );
+            }
+            const issued = await issueCollectionCodeWithRetry(sessionId, secretHash, now);
+            if (!issued.ok) {
+              const errPayload = (await issued.response.json()) as {
+                error: string;
+                message: string;
+              };
+              return errorResponse(
+                issued.response.status,
+                errPayload.error,
+                errPayload.message,
+                corsOrigin,
+              );
+            }
+            return jsonResponse(
+              200,
+              {
+                id: sessionId,
+                status: 'ready',
+                file: {
+                  name: session.file_name,
+                  size: session.file_size,
+                  mime_type: session.mime_type,
+                },
+                collection_code: issued.code,
+                expires_at: issued.expiresAt,
+              },
+              corsOrigin,
+            );
+          }
           return errorResponse(
             409,
             'SESSION_ALREADY_READY',
@@ -1352,9 +1625,13 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
           session.file_name,
           session.mime_type,
           allowZipUploads,
+          metadata.mimeType,
         );
         if (!inspection.ok) {
-          await config.storage.removeObjects([storedPath]);
+          await purgeSessionStorageObjects(config.storage, sessionId, [
+            storedPath,
+            ...(session.issued_upload_paths ?? []),
+          ]);
           return errorResponse(inspection.status, inspection.code, inspection.message, corsOrigin);
         }
 
@@ -1372,8 +1649,11 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
 
         if (!transition.ok) {
           // Race guard: if the receiver cancelled or the session expired during validation,
-          // remove the late-uploaded object immediately.
-          await purgeSessionStorageObjects(config.storage, sessionId, [storedPath]);
+          // remove the late-uploaded object and any previously issued keys immediately.
+          await purgeSessionStorageObjects(config.storage, sessionId, [
+            storedPath,
+            ...(session.issued_upload_paths ?? []),
+          ]);
           if (transition.error_code === 'SESSION_EXPIRED') {
             return errorResponse(
               410,
@@ -1396,6 +1676,14 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
             'Could not finalize this upload.',
             corsOrigin,
           );
+        }
+
+        // Clean up any superseded upload paths from earlier retries now that the final file is verified.
+        const supersededPaths = (session.issued_upload_paths ?? []).filter(
+          (p) => p !== storedPath && p.startsWith(`${sessionId}/`),
+        );
+        if (supersededPaths.length > 0) {
+          await config.storage.removeObjects(supersededPaths).catch(() => undefined);
         }
 
         let collectionCode: string | undefined;
@@ -1439,16 +1727,6 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
       // GET /sessions/:id/download-url (receiver only)
       // -----------------------------------------------------------------------
       if (route.kind === 'download_url') {
-        const ipHash = await getIpHash(request);
-        const limited = await enforceRateLimit(
-          `download:${ipHash}`,
-          downloadRateLimit,
-          RATE_LIMIT_WINDOW_SECONDS,
-          'Too many download link requests. Wait a few minutes and try again.',
-          corsOrigin,
-        );
-        if (limited) return limited;
-
         if (role !== 'receiver') {
           return errorResponse(
             403,
@@ -1515,16 +1793,6 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
       // DELETE /sessions/:id (idempotent cancel / receiver done + explicit deletion result)
       // -----------------------------------------------------------------------
       if (route.kind === 'cancel') {
-        const ipHash = await getIpHash(request);
-        const limited = await enforceRateLimit(
-          `cancel:${ipHash}`,
-          cancelRateLimit,
-          RATE_LIMIT_WINDOW_SECONDS,
-          'Too many cancel requests. Wait a few minutes and try again.',
-          corsOrigin,
-        );
-        if (limited) return limited;
-
         if (
           session.status === 'cancelled' ||
           session.status === 'done' ||
@@ -1533,8 +1801,15 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
           // Best-effort sweep for any late upload arriving after close.
           let deletionStatus: 'already_deleted' | 'pending_cleanup' = 'already_deleted';
           try {
-            await purgeSessionStorageObjects(config.storage, sessionId, [session.file_path]);
-            await config.repository.markStorageDeleted(sessionId);
+            const purge = await purgeSessionStorageObjects(config.storage, sessionId, [
+              session.file_path,
+              ...(session.issued_upload_paths ?? []),
+            ]);
+            if (purge.listSucceeded) {
+              await config.repository.markStorageDeleted(sessionId);
+            } else {
+              deletionStatus = 'pending_cleanup';
+            }
           } catch {
             deletionStatus = 'pending_cleanup';
           }
@@ -1556,9 +1831,14 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
           await config.repository.expireSessionIfOverdue(sessionId);
           let fileDeleted = false;
           try {
-            await purgeSessionStorageObjects(config.storage, sessionId, [session.file_path]);
-            await config.repository.markStorageDeleted(sessionId);
-            fileDeleted = true;
+            const purge = await purgeSessionStorageObjects(config.storage, sessionId, [
+              session.file_path,
+              ...(session.issued_upload_paths ?? []),
+            ]);
+            if (purge.listSucceeded) {
+              await config.repository.markStorageDeleted(sessionId);
+              fileDeleted = true;
+            }
           } catch {
             fileDeleted = false;
           }
@@ -1600,11 +1880,16 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
                   : 'done';
             let deletionStatus: 'already_deleted' | 'pending_cleanup' = 'already_deleted';
             try {
-              await purgeSessionStorageObjects(config.storage, sessionId, [
+              const purge = await purgeSessionStorageObjects(config.storage, sessionId, [
                 transition.previous_file_path,
                 session.file_path,
+                ...(session.issued_upload_paths ?? []),
               ]);
-              await config.repository.markStorageDeleted(sessionId);
+              if (purge.listSucceeded) {
+                await config.repository.markStorageDeleted(sessionId);
+              } else {
+                deletionStatus = 'pending_cleanup';
+              }
             } catch {
               deletionStatus = 'pending_cleanup';
             }
@@ -1644,15 +1929,18 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
         }
 
         // Delete any stored or late-uploaded objects immediately and scrub metadata.
-        // If storage deletion throws, keep storage_deleted_at NULL so cleanup retries safely.
+        // If storage deletion or listing fails, keep storage_deleted_at NULL so cleanup retries safely.
         let fileDeleted = false;
         try {
-          await purgeSessionStorageObjects(config.storage, sessionId, [
+          const purge = await purgeSessionStorageObjects(config.storage, sessionId, [
             transition.previous_file_path,
             session.file_path,
+            ...(session.issued_upload_paths ?? []),
           ]);
-          await config.repository.markStorageDeleted(sessionId);
-          fileDeleted = true;
+          if (purge.listSucceeded) {
+            await config.repository.markStorageDeleted(sessionId);
+            fileDeleted = true;
+          }
         } catch {
           fileDeleted = false;
         }

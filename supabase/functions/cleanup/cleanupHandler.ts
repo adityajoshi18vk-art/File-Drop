@@ -1,5 +1,10 @@
-import { constantTimeEqual } from '../sessions/crypto.ts';
-import type { CleanupRepository, CleanupStorageAdapter, CleanupSummary } from './types.ts';
+import { constantTimeEqualHashed } from '../sessions/crypto.ts';
+import type {
+  CleanupRepository,
+  CleanupStorageAdapter,
+  CleanupSummary,
+  SessionStorageObjectEntry,
+} from './types.ts';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MIN_CLEANUP_SECRET_LENGTH = 32;
@@ -42,6 +47,19 @@ function isClosedStatus(status: string): boolean {
   return status === 'done' || status === 'expired' || status === 'cancelled';
 }
 
+function isPastGraceWindow(createdAt: string | null, nowMs: number, graceMs: number): boolean {
+  if (!createdAt) {
+    // Unknown timestamp: fail safe by preserving until a concrete object timestamp is known
+    // or until handled via a closed DB session record.
+    return false;
+  }
+  const createdMs = Date.parse(createdAt);
+  if (!Number.isFinite(createdMs)) {
+    return false;
+  }
+  return nowMs - createdMs >= graceMs;
+}
+
 export function createCleanupHandler(config: CleanupHandlerConfig) {
   const nowFn = config.now ?? (() => new Date());
   const orphanGraceMs = config.orphanGraceMs ?? DEFAULT_ORPHAN_GRACE_MS;
@@ -66,7 +84,7 @@ export function createCleanupHandler(config: CleanupHandlerConfig) {
     }
 
     const provided = extractBearer(request);
-    if (!provided || !constantTimeEqual(provided, expectedSecret)) {
+    if (!provided || !(await constantTimeEqualHashed(provided, expectedSecret))) {
       return jsonResponse(401, {
         error: 'UNAUTHORIZED',
         message: 'Valid scheduler credentials are required.',
@@ -74,6 +92,7 @@ export function createCleanupHandler(config: CleanupHandlerConfig) {
     }
 
     const now = nowFn();
+    const nowMs = now.getTime();
     let expiredSessions = 0;
     let claimedSessions = 0;
     let deletedSessions = 0;
@@ -89,7 +108,7 @@ export function createCleanupHandler(config: CleanupHandlerConfig) {
       failedItems += 1;
     }
 
-    // 2. Claim closed sessions with undeleted files and remove all objects under their prefix.
+    // 2. Claim closed sessions with undeleted files/issued paths and remove all objects under their prefix.
     const attemptedClaimedIds = new Set<string>();
     try {
       const claimed = await config.repository.claimSessionsForCleanup(batchLimit, leaseSeconds);
@@ -101,6 +120,15 @@ export function createCleanupHandler(config: CleanupHandlerConfig) {
           const targets = new Set<string>();
           if (session.file_path && session.file_path.startsWith(`${session.id}/`)) {
             targets.add(session.file_path);
+          }
+
+          if (typeof config.repository.getSessionIssuedUploadPaths === 'function') {
+            const issued = await config.repository.getSessionIssuedUploadPaths(session.id);
+            for (const path of issued) {
+              if (path && path.startsWith(`${session.id}/`)) {
+                targets.add(path);
+              }
+            }
           }
 
           const listed = await config.storage.listSessionObjects(session.id);
@@ -126,7 +154,7 @@ export function createCleanupHandler(config: CleanupHandlerConfig) {
     }
 
     // 3. Reconcile Storage prefixes to catch late uploads after close/expiry/cancel and orphans.
-    //    Active sessions (waiting/joined/uploading/ready and unexpired) are NEVER touched.
+    //    Active sessions (waiting/joined/uploading/ready/awaiting_approval and unexpired) are NEVER touched.
     try {
       const topEntries = await config.storage.listTopLevelEntries();
       const candidateIds: string[] = [];
@@ -144,10 +172,7 @@ export function createCleanupHandler(config: CleanupHandlerConfig) {
 
       // Remove stray top-level files outside valid session UUID folders once past grace window.
       for (const stray of strayEntries) {
-        const createdMs = stray.createdAt ? Date.parse(stray.createdAt) : 0;
-        const isOldEnough =
-          !Number.isFinite(createdMs) || now.getTime() - createdMs >= orphanGraceMs;
-        if (isOldEnough) {
+        if (isPastGraceWindow(stray.createdAt, nowMs, orphanGraceMs)) {
           try {
             await config.storage.removeObjects([stray.name]);
             orphanObjectsDeleted += 1;
@@ -165,7 +190,7 @@ export function createCleanupHandler(config: CleanupHandlerConfig) {
           const state = stateById.get(folderId);
 
           if (state) {
-            const isOverdue = new Date(state.expires_at).getTime() <= now.getTime();
+            const isOverdue = new Date(state.expires_at).getTime() <= nowMs;
             const isActive = !isClosedStatus(state.status) && !isOverdue;
             if (isActive) {
               continue; // Never touch files belonging to active sessions.
@@ -184,20 +209,31 @@ export function createCleanupHandler(config: CleanupHandlerConfig) {
           }
 
           // True orphan: folder UUID has no DB session record.
-          // Delete only objects older than the grace period to avoid racing new uploads.
-          const folderEntry = topEntries.find((entry) => entry.name === folderId);
-          const folderCreatedMs = folderEntry?.createdAt ? Date.parse(folderEntry.createdAt) : 0;
-          const isOldEnough =
-            !Number.isFinite(folderCreatedMs) || now.getTime() - folderCreatedMs >= orphanGraceMs;
-          if (!isOldEnough) {
-            continue;
-          }
-
+          // Because Supabase virtual folders report created_at = null, inspect each child
+          // object's real created_at timestamp against the grace window.
           try {
-            const objects = await config.storage.listSessionObjects(folderId);
-            if (objects.length > 0) {
-              await config.storage.removeObjects(objects);
-              orphanObjectsDeleted += objects.length;
+            const folderEntry = topEntries.find((entry) => entry.name === folderId);
+            const objectEntries: readonly SessionStorageObjectEntry[] =
+              typeof config.storage.listSessionObjectEntries === 'function'
+                ? await config.storage.listSessionObjectEntries(folderId)
+                : (await config.storage.listSessionObjects(folderId)).map((path) => ({
+                    path,
+                    createdAt: folderEntry?.createdAt ?? null,
+                  }));
+
+            const agedPaths = objectEntries
+              .filter((obj) =>
+                isPastGraceWindow(
+                  obj.createdAt ?? folderEntry?.createdAt ?? null,
+                  nowMs,
+                  orphanGraceMs,
+                ),
+              )
+              .map((obj) => obj.path);
+
+            if (agedPaths.length > 0) {
+              await config.storage.removeObjects(agedPaths);
+              orphanObjectsDeleted += agedPaths.length;
             }
           } catch {
             failedItems += 1;
