@@ -111,6 +111,21 @@ export interface SetCodeResult {
   readonly expires_at: string | null;
 }
 
+export interface FinalizeCodeSessionResult {
+  readonly ok: boolean;
+  readonly error_code:
+    | null
+    | 'INVALID_REQUEST'
+    | 'SESSION_NOT_FOUND'
+    | 'FORBIDDEN'
+    | 'SESSION_EXPIRED'
+    | 'SESSION_CANCELLED'
+    | 'SESSION_CLOSED'
+    | 'INVALID_TRANSITION';
+  readonly expires_at: string | null;
+  readonly previous_file_path?: string | null;
+}
+
 export interface ClaimCodeResult {
   readonly ok: boolean;
   readonly error_code: null | 'INVALID_OR_EXPIRED_CODE';
@@ -201,6 +216,22 @@ export interface SessionRepository {
     codeHash: string,
     expiresAt: string,
   ): Promise<SetCodeResult>;
+  finalizeCodeTextSession?(
+    sessionId: string,
+    senderHash: string,
+    textBody: string,
+    textKind: 'plain' | 'link' | 'code',
+    codeHash: string,
+    expiresAt: string,
+  ): Promise<FinalizeCodeSessionResult>;
+  finalizeCodeFileSession?(
+    sessionId: string,
+    senderHash: string,
+    fileSize: number,
+    mimeType: string,
+    codeHash: string,
+    expiresAt: string,
+  ): Promise<FinalizeCodeSessionResult>;
   claimCodeSession?(
     codeHash: string,
     claimReceiverHash: string,

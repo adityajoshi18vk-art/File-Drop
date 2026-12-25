@@ -678,4 +678,233 @@ describe('Upload First, Collect Later (6-digit code + phone approval)', () => {
     expect(err.compStatus).toBe(500);
     expect(nonUnique.getSetCodeCalls()).toBe(1);
   });
+
+  it('finalizes code-flow text and file sessions atomically without entering invalid intermediate ready state', async () => {
+    const now = new Date('2026-12-25T12:00:00.000Z');
+    const sessions = new Map<string, MutableRow>();
+    const objects = new Map<string, Uint8Array>();
+    const rateCounts = new Map<string, number>();
+    let collisions = 2;
+
+    const assertStrictReadyConstraint = (row: MutableRow) => {
+      if (row.flow_type === 'code' && row.status === 'ready') {
+        const validPending =
+          row.code_hash !== null && row.receiver_hash === null && row.code_issued_at !== null;
+        const validApproved = row.code_hash === null && row.receiver_hash !== null;
+        if (!validPending && !validApproved) {
+          throw new Error('CHECK constraint violation: sessions_state_requirements');
+        }
+      }
+    };
+
+    const strictRepo: SessionRepository = {
+      async createSession() {
+        throw new Error('unused');
+      },
+      async createCodeSession(input) {
+        const row: MutableRow = {
+          id: input.id,
+          flow_type: 'code',
+          receiver_hash: null,
+          join_hash: null,
+          sender_hash: input.sender_hash,
+          code_hash: null,
+          claim_receiver_hash: null,
+          claim_expires_at: null,
+          code_issued_at: null,
+          match_number: input.match_number,
+          status: 'joined',
+          file_path: null,
+          file_name: null,
+          file_size: null,
+          mime_type: null,
+          text_body: null,
+          text_kind: null,
+          created_at: now.toISOString(),
+          expires_at: input.expires_at,
+        };
+        sessions.set(row.id, row);
+        return { ...row };
+      },
+      async getSessionById(id) {
+        const r = sessions.get(id);
+        return r ? { ...r } : null;
+      },
+      async joinSession() {
+        return { ok: false, error_code: 'SESSION_NOT_FOUND', match_number: null, expires_at: null };
+      },
+      async finalizeCodeTextSession(sessionId, senderHash, textBody, textKind, codeHash, expiresAt) {
+        if (collisions > 0) {
+          collisions -= 1;
+          throw new CodeHashConflictError();
+        }
+        const row = sessions.get(sessionId);
+        if (!row || !row.sender_hash || !constantTimeEqual(row.sender_hash, senderHash)) {
+          return { ok: false, error_code: 'FORBIDDEN', expires_at: null };
+        }
+        if (row.status !== 'joined') {
+          return { ok: false, error_code: 'INVALID_TRANSITION', expires_at: row.expires_at };
+        }
+        row.status = 'ready';
+        row.text_body = textBody;
+        row.text_kind = textKind;
+        row.code_hash = codeHash;
+        row.code_issued_at = now.toISOString();
+        row.expires_at = expiresAt;
+        assertStrictReadyConstraint(row);
+        return { ok: true, error_code: null, expires_at: expiresAt };
+      },
+      async finalizeCodeFileSession(sessionId, senderHash, fileSize, mimeType, codeHash, expiresAt) {
+        const row = sessions.get(sessionId);
+        if (!row || !row.sender_hash || !constantTimeEqual(row.sender_hash, senderHash)) {
+          return { ok: false, error_code: 'FORBIDDEN', expires_at: null };
+        }
+        if (row.status !== 'uploading') {
+          return { ok: false, error_code: 'INVALID_TRANSITION', expires_at: row.expires_at };
+        }
+        row.status = 'ready';
+        row.file_size = fileSize;
+        row.mime_type = mimeType;
+        row.code_hash = codeHash;
+        row.code_issued_at = now.toISOString();
+        row.expires_at = expiresAt;
+        assertStrictReadyConstraint(row);
+        return { ok: true, error_code: null, previous_file_path: row.file_path, expires_at: expiresAt };
+      },
+      async claimCodeSession() {
+        return {
+          ok: false,
+          error_code: 'INVALID_OR_EXPIRED_CODE',
+          id: null,
+          match_number: null,
+          claim_expires_at: null,
+          expires_at: null,
+        };
+      },
+      async decideCodeClaim() {
+        return {
+          ok: false,
+          error_code: 'INVALID_TRANSITION',
+          new_status: null,
+          previous_file_path: null,
+          expires_at: null,
+        };
+      },
+      async transitionSession(_id, _role, _hash, target, payload) {
+        if (target === 'ready') {
+          throw new Error('Must NOT call transitionSession(ready) for code-flow atomic finalization');
+        }
+        const row = sessions.get(_id);
+        if (!row) {
+          return {
+            ok: false,
+            error_code: 'SESSION_NOT_FOUND',
+            previous_status: null,
+            new_status: null,
+            previous_file_path: null,
+            expires_at: null,
+          };
+        }
+        const prev = row.status;
+        row.status = target;
+        if (target === 'uploading') {
+          row.file_path = payload?.file_path ?? `${_id}/obj-1`;
+          row.file_name = payload?.file_name ?? 'lab.pdf';
+          row.file_size = payload?.file_size ?? VALID_PDF.byteLength;
+          row.mime_type = payload?.mime_type ?? 'application/pdf';
+        }
+        return {
+          ok: true,
+          error_code: null,
+          previous_status: prev,
+          new_status: target,
+          previous_file_path: null,
+          expires_at: row.expires_at,
+        };
+      },
+      async expireSessionIfOverdue() {
+        return null;
+      },
+      async markStorageDeleted() {
+        return true;
+      },
+      async getActiveStorageBytes() {
+        return 0;
+      },
+      async countActiveSessions() {
+        return 0;
+      },
+      async checkRateLimit(k, limit) {
+        const next = (rateCounts.get(k) ?? 0) + 1;
+        rateCounts.set(k, next);
+        return { allowed: next <= limit, current_count: next, limit_max: limit, retry_after_seconds: 60 };
+      },
+    };
+
+    const strictStorage: StorageAdapter = {
+      async createSignedUploadUrl(path) {
+        objects.set(path, VALID_PDF);
+        return { uploadUrl: `https://storage.local/${path}`, expiresInSeconds: 120 };
+      },
+      async createSignedDownloadUrl(path) {
+        return `https://storage.local/${path}`;
+      },
+      async getObjectMetadata(path) {
+        const b = objects.get(path);
+        return b ? { path, size: b.byteLength, mimeType: 'application/pdf' } : null;
+      },
+      async downloadObjectBytes(path) {
+        return objects.get(path) ?? null;
+      },
+      async removeObjects(paths) {
+        for (const p of paths) objects.delete(p);
+      },
+      async listSessionObjects() {
+        return [...objects.keys()];
+      },
+    };
+
+    const strictHandler = createSessionsHandler({
+      repository: strictRepo,
+      storage: strictStorage,
+      allowedOrigins: parseAllowedOrigins('https://filedrop.example'),
+      codeHmacKey: VALID_HMAC_KEY,
+      ipHashPepper: 'test-ip-hash-pepper-at-least-32-chars-long-009',
+      now: () => now,
+    });
+
+    // Text flow retries cleanly on collision and ends in valid ready+code_hash state
+    const ct = (await (
+      await strictHandler(new Request('https://api.example/functions/v1/sessions/code', { method: 'POST' }))
+    ).json()) as { id: string; sender_secret: string };
+    const textRes = await strictHandler(
+      new Request(`https://api.example/functions/v1/sessions/${ct.id}/text`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ct.sender_secret}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text_kind: 'code', text_body: 'int main() {}' }),
+      }),
+    );
+    expect(textRes.status).toBe(200);
+    expect(((await textRes.json()) as { collection_code: string }).collection_code).toMatch(/^\d{6}$/);
+
+    // File flow finalizes atomically without calling transitionSession('ready')
+    const cf = (await (
+      await strictHandler(new Request('https://api.example/functions/v1/sessions/code', { method: 'POST' }))
+    ).json()) as { id: string; sender_secret: string };
+    await strictHandler(
+      new Request(`https://api.example/functions/v1/sessions/${cf.id}/upload-url`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${cf.sender_secret}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_name: 'lab.pdf', file_size: VALID_PDF.byteLength, mime_type: 'application/pdf' }),
+      }),
+    );
+    const compRes = await strictHandler(
+      new Request(`https://api.example/functions/v1/sessions/${cf.id}/complete`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${cf.sender_secret}` },
+      }),
+    );
+    expect(compRes.status).toBe(200);
+    expect(((await compRes.json()) as { collection_code: string }).collection_code).toMatch(/^\d{6}$/);
+  });
 });

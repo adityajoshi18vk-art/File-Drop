@@ -207,10 +207,142 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
     return (
       codeHmacKey.length >= MIN_CODE_HMAC_KEY_LENGTH &&
       typeof config.repository.createCodeSession === 'function' &&
-      typeof config.repository.setCollectionCode === 'function' &&
+      (typeof config.repository.setCollectionCode === 'function' ||
+        (typeof config.repository.finalizeCodeTextSession === 'function' &&
+          typeof config.repository.finalizeCodeFileSession === 'function')) &&
       typeof config.repository.claimCodeSession === 'function' &&
       typeof config.repository.decideCodeClaim === 'function'
     );
+  }
+
+  async function finalizeCodeTextWithRetry(
+    sessionId: string,
+    senderHash: string,
+    textBody: string,
+    textKind: 'plain' | 'link' | 'code',
+    now: Date,
+  ): Promise<
+    | { readonly ok: true; readonly code: string; readonly expiresAt: string }
+    | { readonly ok: false; readonly status: number; readonly error: string; readonly message: string }
+  > {
+    const codeExpiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
+    for (let attempt = 1; attempt <= MAX_CODE_GENERATION_ATTEMPTS; attempt += 1) {
+      const candidateCode = generateCollectionCode();
+      const codeHash = await hmacSha256Hex(codeHmacKey, candidateCode);
+      try {
+        const result = await config.repository.finalizeCodeTextSession!(
+          sessionId,
+          senderHash,
+          textBody,
+          textKind,
+          codeHash,
+          codeExpiresAt,
+        );
+        if (!result.ok) {
+          if (result.error_code === 'SESSION_EXPIRED') {
+            return {
+              ok: false,
+              status: 410,
+              error: 'SESSION_EXPIRED',
+              message: 'This session has expired.',
+            };
+          }
+          if (result.error_code === 'SESSION_CANCELLED') {
+            return {
+              ok: false,
+              status: 409,
+              error: 'SESSION_CANCELLED',
+              message: 'This session was cancelled.',
+            };
+          }
+          return {
+            ok: false,
+            status: 409,
+            error: result.error_code ?? 'INVALID_TRANSITION',
+            message: 'Could not save text for this session.',
+          };
+        }
+        return { ok: true, code: candidateCode, expiresAt: result.expires_at ?? codeExpiresAt };
+      } catch (error) {
+        if (error instanceof CodeHashConflictError) {
+          continue;
+        }
+        throw error;
+      }
+    }
+    return {
+      ok: false,
+      status: 503,
+      error: 'SERVICE_UNAVAILABLE',
+      message: 'Could not generate a unique collection code right now. Try again.',
+    };
+  }
+
+  async function finalizeCodeFileWithRetry(
+    sessionId: string,
+    senderHash: string,
+    fileSize: number,
+    mimeType: string,
+    now: Date,
+  ): Promise<
+    | { readonly ok: true; readonly code: string; readonly expiresAt: string }
+    | { readonly ok: false; readonly error_code: string | null; readonly status: number; readonly error: string; readonly message: string }
+  > {
+    const codeExpiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
+    for (let attempt = 1; attempt <= MAX_CODE_GENERATION_ATTEMPTS; attempt += 1) {
+      const candidateCode = generateCollectionCode();
+      const codeHash = await hmacSha256Hex(codeHmacKey, candidateCode);
+      try {
+        const result = await config.repository.finalizeCodeFileSession!(
+          sessionId,
+          senderHash,
+          fileSize,
+          mimeType,
+          codeHash,
+          codeExpiresAt,
+        );
+        if (!result.ok) {
+          if (result.error_code === 'SESSION_EXPIRED') {
+            return {
+              ok: false,
+              error_code: 'SESSION_EXPIRED',
+              status: 410,
+              error: 'SESSION_EXPIRED',
+              message: 'This session expired while verifying the file. The file was deleted.',
+            };
+          }
+          if (result.error_code === 'SESSION_CANCELLED') {
+            return {
+              ok: false,
+              error_code: 'SESSION_CANCELLED',
+              status: 409,
+              error: 'SESSION_CANCELLED',
+              message: 'This session was cancelled. The uploaded file was deleted.',
+            };
+          }
+          return {
+            ok: false,
+            error_code: result.error_code,
+            status: 409,
+            error: result.error_code ?? 'INVALID_TRANSITION',
+            message: 'Could not finalize this upload.',
+          };
+        }
+        return { ok: true, code: candidateCode, expiresAt: result.expires_at ?? codeExpiresAt };
+      } catch (error) {
+        if (error instanceof CodeHashConflictError) {
+          continue;
+        }
+        throw error;
+      }
+    }
+    return {
+      ok: false,
+      error_code: 'SERVICE_UNAVAILABLE',
+      status: 503,
+      error: 'SERVICE_UNAVAILABLE',
+      message: 'Could not generate a unique collection code right now. Try again.',
+    };
   }
 
   async function issueCollectionCodeWithRetry(
@@ -1016,6 +1148,44 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
           return errorResponse(validation.status, validation.code, validation.message, corsOrigin);
         }
 
+        // Code-flow sessions MUST finalize payload + ready + code_hash atomically so
+        // PostgreSQL's strict sessions_state_requirements constraint is never violated.
+        if (
+          session.flow_type === 'code' &&
+          typeof config.repository.finalizeCodeTextSession === 'function'
+        ) {
+          if (!isCodeFlowConfigured()) {
+            return errorResponse(
+              503,
+              'CODE_FLOW_NOT_CONFIGURED',
+              'Collection codes are temporarily unavailable.',
+              corsOrigin,
+            );
+          }
+          const finalized = await finalizeCodeTextWithRetry(
+            sessionId,
+            secretHash,
+            validation.textBody,
+            validation.textKind,
+            now,
+          );
+          if (!finalized.ok) {
+            return errorResponse(finalized.status, finalized.error, finalized.message, corsOrigin);
+          }
+          return jsonResponse(
+            200,
+            {
+              id: sessionId,
+              status: 'ready',
+              text_kind: validation.textKind,
+              char_count: validation.charCount,
+              collection_code: finalized.code,
+              expires_at: finalized.expiresAt,
+            },
+            corsOrigin,
+          );
+        }
+
         const transition = await config.repository.transitionSession(
           sessionId,
           'sender',
@@ -1633,6 +1803,64 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
             ...(session.issued_upload_paths ?? []),
           ]);
           return errorResponse(inspection.status, inspection.code, inspection.message, corsOrigin);
+        }
+
+        // Code-flow sessions MUST finalize verified file + ready + code_hash atomically so
+        // PostgreSQL's strict sessions_state_requirements constraint is never violated.
+        if (
+          session.flow_type === 'code' &&
+          typeof config.repository.finalizeCodeFileSession === 'function'
+        ) {
+          if (!isCodeFlowConfigured()) {
+            return errorResponse(
+              503,
+              'CODE_FLOW_NOT_CONFIGURED',
+              'Collection codes are temporarily unavailable.',
+              corsOrigin,
+            );
+          }
+          const finalized = await finalizeCodeFileWithRetry(
+            sessionId,
+            secretHash,
+            inspection.actualSize,
+            inspection.verifiedMimeType,
+            now,
+          );
+          if (!finalized.ok) {
+            if (
+              finalized.error_code === 'SESSION_EXPIRED' ||
+              finalized.error_code === 'SESSION_CANCELLED'
+            ) {
+              await purgeSessionStorageObjects(config.storage, sessionId, [
+                storedPath,
+                ...(session.issued_upload_paths ?? []),
+              ]);
+            }
+            return errorResponse(finalized.status, finalized.error, finalized.message, corsOrigin);
+          }
+
+          const supersededPaths = (session.issued_upload_paths ?? []).filter(
+            (p) => p !== storedPath && p.startsWith(`${sessionId}/`),
+          );
+          if (supersededPaths.length > 0) {
+            await config.storage.removeObjects(supersededPaths).catch(() => undefined);
+          }
+
+          return jsonResponse(
+            200,
+            {
+              id: sessionId,
+              status: 'ready',
+              file: {
+                name: session.file_name,
+                size: inspection.actualSize,
+                mime_type: inspection.verifiedMimeType,
+              },
+              collection_code: finalized.code,
+              expires_at: finalized.expiresAt,
+            },
+            corsOrigin,
+          );
         }
 
         // Atomically finalize uploading -> ready with server-verified size and MIME.

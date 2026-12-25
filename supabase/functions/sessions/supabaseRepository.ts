@@ -5,6 +5,7 @@ import {
   type CreateCodeSessionInput,
   type CreateSessionInput,
   type DecideClaimResult,
+  type FinalizeCodeSessionResult,
   type JoinSessionResult,
   type RateLimitResult,
   type ReserveUploadSlotResult,
@@ -166,6 +167,72 @@ export function createSupabaseRepository(
       }
 
       return data[0] as SetCodeResult;
+    },
+
+    async finalizeCodeTextSession(
+      sessionId: string,
+      senderHash: string,
+      textBody: string,
+      textKind: 'plain' | 'link' | 'code',
+      codeHash: string,
+      expiresAt: string,
+    ): Promise<FinalizeCodeSessionResult> {
+      const { data, error } = await client.rpc('finalize_code_text_session', {
+        p_session_id: sessionId,
+        p_sender_hash: senderHash,
+        p_text_body: textBody,
+        p_text_kind: textKind,
+        p_code_hash: codeHash,
+        p_expires_at: expiresAt,
+      });
+
+      if (error) {
+        const errCode = (error as { code?: string }).code;
+        const errMessage = `${error.message ?? ''} ${(error as { details?: string }).details ?? ''}`;
+        if (errCode === '23505' && errMessage.includes('sessions_code_hash_uidx')) {
+          throw new CodeHashConflictError();
+        }
+        throw new Error('Database finalize code text RPC failed.');
+      }
+
+      if (!Array.isArray(data) || data.length === 0) {
+        throw new Error('Database finalize code text RPC returned empty.');
+      }
+
+      return data[0] as FinalizeCodeSessionResult;
+    },
+
+    async finalizeCodeFileSession(
+      sessionId: string,
+      senderHash: string,
+      fileSize: number,
+      mimeType: string,
+      codeHash: string,
+      expiresAt: string,
+    ): Promise<FinalizeCodeSessionResult> {
+      const { data, error } = await client.rpc('finalize_code_file_session', {
+        p_session_id: sessionId,
+        p_sender_hash: senderHash,
+        p_file_size: fileSize,
+        p_mime_type: mimeType,
+        p_code_hash: codeHash,
+        p_expires_at: expiresAt,
+      });
+
+      if (error) {
+        const errCode = (error as { code?: string }).code;
+        const errMessage = `${error.message ?? ''} ${(error as { details?: string }).details ?? ''}`;
+        if (errCode === '23505' && errMessage.includes('sessions_code_hash_uidx')) {
+          throw new CodeHashConflictError();
+        }
+        throw new Error('Database finalize code file RPC failed.');
+      }
+
+      if (!Array.isArray(data) || data.length === 0) {
+        throw new Error('Database finalize code file RPC returned empty.');
+      }
+
+      return data[0] as FinalizeCodeSessionResult;
     },
 
     async claimCodeSession(
