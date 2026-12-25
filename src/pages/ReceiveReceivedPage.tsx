@@ -34,10 +34,12 @@ export function ReceiveReceivedPage() {
   const storedSession = useMemo(() => loadReceiverSession(), []);
   const isLive = storedSession !== null && runtime.ok;
 
+  const sessionId = storedSession?.id ?? null;
   const [liveFile, setLiveFile] = useState<PreviewFile | null>(null);
   const [liveText, setLiveText] = useState<{ body: string; kind: TextKind } | null>(null);
   const [expiresAt, setExpiresAt] = useState<string | null>(storedSession?.expiresAt ?? null);
   const [isLoadingFile, setIsLoadingFile] = useState<boolean>(isLive);
+  const [loadError, setLoadError] = useState<{ code: string; message: string } | null>(null);
   const [downloadError, setDownloadError] = useState<{ code: string; message: string } | null>(
     null,
   );
@@ -46,11 +48,19 @@ export function ReceiveReceivedPage() {
   const doneGuard = useSubmitGuard();
 
   useEffect(() => {
+    setLiveFile(null);
+    setLiveText(null);
+    setLoadError(null);
+    setDownloadError(null);
+    setConfirmDoneOpen(false);
+    setExpiresAt(storedSession?.expiresAt ?? null);
+
     if (!storedSession || !runtime.ok) {
       setIsLoadingFile(false);
       return;
     }
 
+    setIsLoadingFile(true);
     let active = true;
     const controller = new AbortController();
     void getSessionStatus(
@@ -84,22 +94,27 @@ export function ReceiveReceivedPage() {
             extension: getFileExtension(status.file.name),
           });
           setLiveText(null);
-        } else if (status.role === 'receiver' && status.text_body) {
+        } else if (status.role === 'receiver' && typeof status.text_body === 'string') {
           setLiveText({
             body: status.text_body,
             kind: status.text_kind ?? 'plain',
           });
           setLiveFile(null);
+        } else {
+          setLiveFile(null);
+          setLiveText(null);
         }
       })
       .catch((error: unknown) => {
         if (!active || (error instanceof DOMException && error.name === 'AbortError')) return;
+        setLiveFile(null);
+        setLiveText(null);
         if (error instanceof ApiError) {
-          setDownloadError({ code: error.code, message: error.message });
+          setLoadError({ code: error.code, message: error.message });
         } else {
-          setDownloadError({
+          setLoadError({
             code: 'NETWORK_ERROR',
-            message: 'Could not load received file details.',
+            message: 'Could not load received transfer details.',
           });
         }
       })
@@ -111,7 +126,7 @@ export function ReceiveReceivedPage() {
       active = false;
       controller.abort();
     };
-  }, [navigate, runtime, storedSession]);
+  }, [navigate, runtime, sessionId, storedSession]);
 
   function handleDownloadClick() {
     void downloadGuard.run(async () => {
@@ -188,16 +203,69 @@ export function ReceiveReceivedPage() {
   }
 
   const displayedFile = isLive ? liveFile : PREVIEW_FILE;
+  const transferType: 'loading' | 'text' | 'file' | 'empty' = isLoadingFile
+    ? 'loading'
+    : liveText !== null
+      ? 'text'
+      : displayedFile !== null
+        ? 'file'
+        : 'empty';
+  const isTextTransfer = transferType === 'text';
+  const isFileTransfer = transferType === 'file';
+
+  const statusLabel =
+    transferType === 'loading'
+      ? 'Loading transfer'
+      : isTextTransfer
+        ? 'Text received'
+        : isFileTransfer
+          ? isLive
+            ? 'File received'
+            : 'File received (preview)'
+          : loadError
+            ? 'Could not load transfer'
+            : 'No content';
+
+  const heading =
+    transferType === 'loading'
+      ? 'Loading transfer'
+      : isTextTransfer
+        ? 'Text received'
+        : isFileTransfer
+          ? 'Ready to download'
+          : loadError
+            ? 'Could not load transfer'
+            : 'No content available';
+
+  const subtitle =
+    transferType === 'loading'
+      ? 'Fetching received details from the server.'
+      : isTextTransfer
+        ? 'Copy what you need, then tap Done to delete it from the database.'
+        : isFileTransfer
+          ? 'Save the file to this computer, then tap Done to delete the copy from the server.'
+          : loadError
+            ? 'Check your connection or start a new receive session.'
+            : 'The sender has not completed a transfer for this session.';
 
   return (
     <AppShell backTo="/" showHost>
       <div className="flex flex-col gap-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <StatusIndicator
-            tone="accent"
-            icon={<CheckCircle2 className="h-4 w-4" strokeWidth={1.75} />}
+            tone={loadError ? 'warning' : 'accent'}
+            icon={
+              transferType === 'loading' ? (
+                <Loader2
+                  className="h-4 w-4 animate-spin motion-reduce:animate-none"
+                  strokeWidth={1.75}
+                />
+              ) : (
+                <CheckCircle2 className="h-4 w-4" strokeWidth={1.75} />
+              )
+            }
           >
-            {isLive ? 'File received' : 'File received (preview)'}
+            {statusLabel}
           </StatusIndicator>
           {expiresAt ? (
             <Countdown
@@ -218,16 +286,12 @@ export function ReceiveReceivedPage() {
           <div className="flex flex-col gap-6">
             <div>
               <h1 id="received-title" className="text-2xl font-semibold tracking-tight text-ink">
-                {liveText ? 'Text received' : 'Ready to download'}
+                {heading}
               </h1>
-              <p className="mt-2 text-base leading-6 text-ink-muted">
-                {liveText
-                  ? 'Copy what you need, then tap Done to delete it from the database.'
-                  : 'Save the file to this computer, then tap Done to delete the copy from the server.'}
-              </p>
+              <p className="mt-2 text-base leading-6 text-ink-muted">{subtitle}</p>
             </div>
 
-            {isLoadingFile ? (
+            {transferType === 'loading' ? (
               <div className="flex items-center gap-3 rounded-[10px] border border-line bg-canvas p-4">
                 <Loader2
                   className="h-5 w-5 animate-spin text-accent motion-reduce:animate-none"
@@ -236,10 +300,17 @@ export function ReceiveReceivedPage() {
                 />
                 <span className="text-base text-ink-muted">Loading received content...</span>
               </div>
-            ) : liveText ? (
+            ) : isTextTransfer && liveText ? (
               <TextDisplay textBody={liveText.body} textKind={liveText.kind} />
-            ) : displayedFile ? (
+            ) : isFileTransfer && displayedFile ? (
               <FileDetails file={displayedFile} />
+            ) : loadError ? (
+              <ErrorBox
+                code={loadError.code}
+                title="Could not load received content"
+                message={loadError.message}
+                nextStep="Reload this page or return to the receive screen to start a new session."
+              />
             ) : (
               <ErrorBox
                 code="FILE_NOT_READY"
@@ -249,7 +320,11 @@ export function ReceiveReceivedPage() {
               />
             )}
 
-            <SafetyNotice variant="open-warning" />
+            {isTextTransfer ? (
+              <SafetyNotice variant="text-warning" />
+            ) : isFileTransfer ? (
+              <SafetyNotice variant="open-warning" />
+            ) : null}
 
             {downloadError ? (
               <ErrorBox
@@ -261,7 +336,7 @@ export function ReceiveReceivedPage() {
             ) : null}
 
             <div className="flex flex-col gap-3 sm:flex-row">
-              {liveText ? null : displayedFile ? (
+              {isTextTransfer || transferType === 'loading' ? null : isFileTransfer ? (
                 <PrimaryButton
                   fullWidth
                   isLoading={downloadGuard.isSubmitting}
@@ -286,17 +361,23 @@ export function ReceiveReceivedPage() {
               </SecondaryButton>
             </div>
 
-            <p className="text-sm leading-5 text-ink-muted">
-              Download links expire after 60 seconds and force file download as an attachment.
-            </p>
+            {isFileTransfer ? (
+              <p className="text-sm leading-5 text-ink-muted">
+                Download links expire after 60 seconds and force file download as an attachment.
+              </p>
+            ) : null}
           </div>
         </Card>
       </div>
 
       <ConfirmationDialog
         open={confirmDoneOpen}
-        title="Close session and delete file?"
-        description="Tap Done only after you have saved the file you need. Closing this session deletes the copy on the server."
+        title={isTextTransfer ? 'Close session and delete text?' : 'Close session and delete file?'}
+        description={
+          isTextTransfer
+            ? 'Tap Done only after you have copied what you need. Closing this session deletes the text on the server.'
+            : 'Tap Done only after you have saved the file you need. Closing this session deletes the copy on the server.'
+        }
         confirmLabel="Done and delete"
         cancelLabel="Go back"
         isConfirming={doneGuard.isSubmitting}

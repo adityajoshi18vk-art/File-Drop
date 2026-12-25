@@ -1,7 +1,7 @@
 import { AlertTriangle, Trash2 } from 'lucide-react';
 
 export interface SafetyChecklistProps {
-  variant: 'open-warning' | 'cleanup-reminder';
+  variant: 'open-warning' | 'text-warning' | 'cleanup-reminder';
   className?: string;
 }
 
@@ -22,6 +22,27 @@ export function SafetyChecklist({ variant, className = '' }: SafetyChecklistProp
           <p className="mt-1 text-base leading-6 text-ink">
             Check the file name and size before opening it on this computer. If you did not send
             this file, tap Done to delete it without downloading.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (variant === 'text-warning') {
+    return (
+      <div
+        role="note"
+        className={`flex gap-3 rounded-[10px] border border-warning-border bg-warning-soft p-4 ${className}`}
+      >
+        <AlertTriangle
+          className="mt-0.5 h-5 w-5 shrink-0 text-warning"
+          strokeWidth={1.75}
+          aria-hidden="true"
+        />
+        <div className="min-w-0">
+          <p className="text-base font-medium text-warning">Check shared text carefully</p>
+          <p className="mt-1 text-base leading-6 text-ink">
+            Review shared text before opening links or copying content.
           </p>
         </div>
       </div>
