@@ -1,5 +1,6 @@
 import type { PreviewFile } from '../types/transfer';
 import { getFileExtension } from '../utils/format';
+import { isSafeHttpUrl } from '../utils/safeLinks';
 
 /**
  * UX-ONLY client-side validation.
@@ -51,7 +52,8 @@ export type ValidationErrorCode =
   | 'UNSUPPORTED_FILE_TYPE'
   | 'FILE_TOO_LARGE'
   | 'EMPTY_TEXT'
-  | 'TEXT_TOO_LONG';
+  | 'TEXT_TOO_LONG'
+  | 'UNSUPPORTED_URL_SCHEME';
 
 export interface ValidationFailure {
   readonly ok: false;
@@ -209,18 +211,35 @@ export function validateSelectedFile(file: File | null | undefined): FileValidat
   };
 }
 
-export function validateTextSnippet(rawText: string): TextValidationResult {
+export function validateTextSnippet(
+  rawText: string,
+  kind: 'plain' | 'link' | 'code' = 'plain',
+): TextValidationResult {
+  if (rawText.includes('\u0000')) {
+    return {
+      ok: false,
+      code: 'EMPTY_TEXT',
+      title: 'Invalid characters in text',
+      message: 'Text content cannot contain null bytes.',
+      nextStep: 'Remove hidden binary characters and try again.',
+    };
+  }
+
   if (rawText.trim().length === 0) {
     return {
       ok: false,
       code: 'EMPTY_TEXT',
       title: 'Text is empty',
-      message: 'Enter a link, note, or code snippet before sending.',
-      nextStep: 'Paste text into the box or switch back to File mode.',
+      message:
+        kind === 'link'
+          ? 'Paste an http:// or https:// link before sending.'
+          : 'Enter text or a code snippet before sending.',
+      nextStep: 'Enter content into the box or switch back to File mode.',
     };
   }
 
-  if (rawText.length > MAX_TEXT_SNIPPET_LENGTH) {
+  const charCount = Array.from(rawText).length;
+  if (charCount > MAX_TEXT_SNIPPET_LENGTH) {
     return {
       ok: false,
       code: 'TEXT_TOO_LONG',
@@ -228,6 +247,20 @@ export function validateTextSnippet(rawText: string): TextValidationResult {
       message: `Text snippets must be ${MAX_TEXT_SNIPPET_LENGTH.toLocaleString()} characters or fewer.`,
       nextStep: 'Shorten the text or send it as a .txt file instead.',
     };
+  }
+
+  if (kind === 'link') {
+    const trimmed = rawText.trim();
+    if (!isSafeHttpUrl(trimmed)) {
+      return {
+        ok: false,
+        code: 'UNSUPPORTED_URL_SCHEME',
+        title: 'Only HTTP and HTTPS links are allowed',
+        message: 'Links using javascript:, data:, file:, vbscript:, or other schemes are rejected.',
+        nextStep: 'Paste a link starting with https:// or http://.',
+      };
+    }
+    return { ok: true, text: trimmed };
   }
 
   return { ok: true, text: rawText };

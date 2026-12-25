@@ -49,12 +49,20 @@ export function AppShell({
               in v1.
             </span>
           </p>
-          <Link
-            to="/states"
-            className="shrink-0 font-medium text-ink-muted underline underline-offset-4 hover:text-ink"
-          >
-            Preview states
-          </Link>
+          <div className="flex shrink-0 items-center gap-4">
+            <Link
+              to="/privacy"
+              className="font-medium text-ink-muted underline underline-offset-4 hover:text-ink"
+            >
+              Privacy
+            </Link>
+            <Link
+              to="/states"
+              className="font-medium text-ink-muted underline underline-offset-4 hover:text-ink"
+            >
+              Preview states
+            </Link>
+          </div>
         </div>
       </footer>
     </div>

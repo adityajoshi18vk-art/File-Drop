@@ -36,9 +36,13 @@ export function isOriginAllowed(origin: string | null, allowedOrigins: readonly 
 
 export function buildSecurityHeaders(origin?: string | null): Headers {
   const headers = new Headers({
-    'Cache-Control': 'no-store',
+    'Cache-Control': 'no-store, max-age=0',
     Pragma: 'no-cache',
     'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
   });
 
   if (origin) {

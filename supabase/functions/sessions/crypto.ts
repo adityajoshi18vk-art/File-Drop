@@ -42,6 +42,40 @@ export function generateMatchNumber(): number {
 }
 
 /**
+ * Generates a cryptographically random 6-digit collection code ('000000'..'999999')
+ * using rejection sampling over Uint32Array to avoid modulo bias.
+ */
+export function generateCollectionCode(): string {
+  const buffer = new Uint32Array(1);
+  // 4,294,000,000 is the largest multiple of 1,000,000 below 2^32 (4,294,967,296).
+  while (true) {
+    crypto.getRandomValues(buffer);
+    const value = buffer[0] ?? 4_294_967_295;
+    if (value < 4_294_000_000) {
+      return String(value % 1_000_000).padStart(6, '0');
+    }
+  }
+}
+
+/**
+ * Computes a keyed lowercase HMAC-SHA-256 hex digest using Web Crypto.
+ * Used for low-entropy 6-digit collection codes so an offline DB dump without
+ * CODE_HMAC_KEY cannot be trivially brute-forced.
+ */
+export async function hmacSha256Hex(secretKey: string, value: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secretKey),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const signature = await crypto.subtle.sign('HMAC', key, encoder.encode(value));
+  return bytesToHex(new Uint8Array(signature));
+}
+
+/**
  * Computes a lowercase SHA-256 hex digest using Web Crypto.
  *
  * NOTE: SHA-256 is appropriate ONLY for high-entropy secrets (>= 128 bits, here 256 bits).

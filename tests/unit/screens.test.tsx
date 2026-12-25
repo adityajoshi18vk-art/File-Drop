@@ -99,7 +99,7 @@ describe('File Drop screens', () => {
     expect(screen.getByText('practical.pdf')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('tab', { name: 'Text or code' }));
-    expect(screen.getByLabelText('Text, link, or code snippet')).toBeInTheDocument();
+    expect(screen.getByLabelText('Plain text')).toBeInTheDocument();
   });
 
   it('renders Sending idle, uploading preview, and retryable failure honestly', () => {
@@ -112,7 +112,7 @@ describe('File Drop screens', () => {
       <SendSendingPage />,
     );
     expect(screen.getByRole('progressbar', { name: 'Upload progress' })).toHaveAttribute(
-      'aria-valuenow',
+      'value',
       '64',
     );
     unmountUploading();

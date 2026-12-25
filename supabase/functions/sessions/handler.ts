@@ -1,8 +1,11 @@
+import { resolveClientIp, type TrustedProxyConfig } from './clientIp.ts';
 import { buildSecurityHeaders, isOriginAllowed } from './cors.ts';
 import {
   constantTimeEqual,
+  generateCollectionCode,
   generateMatchNumber,
   generateOpaqueSecret,
+  hmacSha256Hex,
   sha256Hex,
 } from './crypto.ts';
 import { errorResponse, jsonResponse } from './errors.ts';
@@ -13,7 +16,14 @@ import {
   validateUploadMetadata,
 } from './fileValidation.ts';
 import { purgeSessionStorageObjects } from './storageCleanup.ts';
-import type { SessionRecord, SessionRepository, SessionRole, StorageAdapter } from './types.ts';
+import { MAX_TEXT_BODY_BYTES, validateServerTextSubmission } from './textValidation.ts';
+import {
+  CodeHashConflictError,
+  type SessionRecord,
+  type SessionRepository,
+  type SessionRole,
+  type StorageAdapter,
+} from './types.ts';
 import {
   extractBearerToken,
   isValidUuid,
@@ -24,8 +34,26 @@ import {
 const SESSION_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const DOWNLOAD_URL_TTL_SECONDS = 60;
 const DEFAULT_GLOBAL_STORAGE_CAP_BYTES = 500 * 1024 * 1024; // 500 MiB
+const DEFAULT_GLOBAL_DAILY_UPLOAD_CAP = 500;
+const DEFAULT_MAX_ACTIVE_SESSIONS = 500;
+const DEFAULT_SESSION_CREATE_RATE_LIMIT = 10;
+const DEFAULT_JOIN_RATE_LIMIT = 20;
+const DEFAULT_STATUS_IP_RATE_LIMIT = 600;
+const DEFAULT_STATUS_SESSION_RATE_LIMIT = 400;
 const DEFAULT_UPLOAD_RATE_LIMIT = 10;
-const RATE_LIMIT_WINDOW_SECONDS = 600;
+const DEFAULT_COMPLETE_RATE_LIMIT = 20;
+const DEFAULT_DOWNLOAD_RATE_LIMIT = 30;
+const DEFAULT_CANCEL_RATE_LIMIT = 30;
+const DEFAULT_TEXT_RATE_LIMIT = 20;
+const DEFAULT_CODE_ATTEMPTS_RATE_LIMIT = 10;
+const DEFAULT_GLOBAL_CODE_CLAIMS_RATE_LIMIT = 100;
+const DEFAULT_APPROVE_RATE_LIMIT = 10;
+const APPROVAL_WINDOW_SECONDS = 120;
+const MAX_CODE_GENERATION_ATTEMPTS = 5;
+const MIN_CODE_HMAC_KEY_LENGTH = 32;
+const SIX_DIGIT_CODE_RE = /^\d{6}$/;
+const RATE_LIMIT_WINDOW_SECONDS = 600; // 10 minutes
+const DAILY_WINDOW_SECONDS = 86_400; // 24 hours
 
 export interface SessionsHandlerConfig {
   readonly repository: SessionRepository;
@@ -34,13 +62,29 @@ export interface SessionsHandlerConfig {
   readonly uploadsEnabled?: boolean;
   readonly allowZipUploads?: boolean;
   readonly globalStorageCapBytes?: number;
+  readonly globalDailyUploadCap?: number;
+  readonly maxActiveSessions?: number;
+  readonly sessionCreateRateLimitPer10m?: number;
+  readonly joinRateLimitPer10m?: number;
+  readonly statusIpRateLimitPer10m?: number;
+  readonly statusSessionRateLimitPer10m?: number;
   readonly uploadRateLimitPer10m?: number;
+  readonly completeRateLimitPer10m?: number;
+  readonly downloadRateLimitPer10m?: number;
+  readonly cancelRateLimitPer10m?: number;
+  readonly textRateLimitPer10m?: number;
+  readonly codeAttemptsRateLimitPer10m?: number;
+  readonly globalCodeClaimsPer10m?: number;
+  readonly approveRateLimitPer10m?: number;
+  readonly codeHmacKey?: string;
   readonly ipHashPepper?: string;
+  readonly trustedProxy?: TrustedProxyConfig;
   readonly now?: () => Date;
 }
 
 function authenticateParticipant(session: SessionRecord, secretHash: string): SessionRole | null {
-  const matchesReceiver = constantTimeEqual(session.receiver_hash, secretHash);
+  const matchesReceiver =
+    session.receiver_hash !== null && constantTimeEqual(session.receiver_hash, secretHash);
   const matchesSender =
     session.sender_hash !== null && constantTimeEqual(session.sender_hash, secretHash);
 
@@ -53,8 +97,21 @@ function authenticateParticipant(session: SessionRecord, secretHash: string): Se
   return null;
 }
 
+function isPendingClaimant(session: SessionRecord, secretHash: string): boolean {
+  return (
+    session.flow_type === 'code' &&
+    session.status === 'awaiting_approval' &&
+    Boolean(session.claim_receiver_hash) &&
+    constantTimeEqual(session.claim_receiver_hash ?? '', secretHash)
+  );
+}
+
 function buildRoleStatusPayload(session: SessionRecord, role: SessionRole, now: Date) {
-  const isExpired = new Date(session.expires_at).getTime() <= now.getTime();
+  const isExpired =
+    new Date(session.expires_at).getTime() <= now.getTime() ||
+    (session.status === 'awaiting_approval' &&
+      Boolean(session.claim_expires_at) &&
+      new Date(session.claim_expires_at ?? '').getTime() <= now.getTime());
   const effectiveStatus =
     isExpired && !['done', 'expired', 'cancelled'].includes(session.status)
       ? 'expired'
@@ -69,6 +126,8 @@ function buildRoleStatusPayload(session: SessionRecord, role: SessionRole, now: 
       status: effectiveStatus,
       match_number: session.match_number,
       expires_at: session.expires_at,
+      claim_expires_at:
+        effectiveStatus === 'awaiting_approval' ? (session.claim_expires_at ?? null) : null,
       phone_connected: session.sender_hash !== null && effectiveStatus !== 'waiting',
       can_download: effectiveStatus === 'ready' && !isExpired && hasFile,
       file:
@@ -80,6 +139,10 @@ function buildRoleStatusPayload(session: SessionRecord, role: SessionRole, now: 
             }
           : null,
       text_body: effectiveStatus === 'ready' ? session.text_body : null,
+      text_kind:
+        effectiveStatus === 'ready'
+          ? (session.text_kind ?? (session.text_body ? 'plain' : null))
+          : null,
     };
   }
 
@@ -89,9 +152,14 @@ function buildRoleStatusPayload(session: SessionRecord, role: SessionRole, now: 
     status: effectiveStatus,
     match_number: session.match_number,
     expires_at: session.expires_at,
+    claim_expires_at:
+      effectiveStatus === 'awaiting_approval' ? (session.claim_expires_at ?? null) : null,
     can_download: false,
     file:
-      (effectiveStatus === 'uploading' || effectiveStatus === 'ready') && hasFile
+      (effectiveStatus === 'uploading' ||
+        effectiveStatus === 'ready' ||
+        effectiveStatus === 'awaiting_approval') &&
+      hasFile
         ? {
             name: session.file_name,
             size: session.file_size,
@@ -101,22 +169,126 @@ function buildRoleStatusPayload(session: SessionRecord, role: SessionRole, now: 
   };
 }
 
-function readClientIp(request: Request): string {
-  const forwarded = request.headers.get('x-forwarded-for');
-  if (forwarded) {
-    const first = forwarded.split(',')[0]?.trim();
-    if (first) return first;
-  }
-  return request.headers.get('cf-connecting-ip')?.trim() || 'unknown';
-}
-
 export function createSessionsHandler(config: SessionsHandlerConfig) {
   const nowFn = config.now ?? (() => new Date());
   const uploadsEnabled = config.uploadsEnabled ?? true;
   const allowZipUploads = config.allowZipUploads ?? false;
   const globalStorageCapBytes = config.globalStorageCapBytes ?? DEFAULT_GLOBAL_STORAGE_CAP_BYTES;
+  const globalDailyUploadCap = config.globalDailyUploadCap ?? DEFAULT_GLOBAL_DAILY_UPLOAD_CAP;
+  const maxActiveSessions = config.maxActiveSessions ?? DEFAULT_MAX_ACTIVE_SESSIONS;
+  const sessionCreateRateLimit =
+    config.sessionCreateRateLimitPer10m ?? DEFAULT_SESSION_CREATE_RATE_LIMIT;
+  const joinRateLimit = config.joinRateLimitPer10m ?? DEFAULT_JOIN_RATE_LIMIT;
+  const statusIpRateLimit = config.statusIpRateLimitPer10m ?? DEFAULT_STATUS_IP_RATE_LIMIT;
+  const statusSessionRateLimit =
+    config.statusSessionRateLimitPer10m ?? DEFAULT_STATUS_SESSION_RATE_LIMIT;
   const uploadRateLimitPer10m = config.uploadRateLimitPer10m ?? DEFAULT_UPLOAD_RATE_LIMIT;
+  const completeRateLimit = config.completeRateLimitPer10m ?? DEFAULT_COMPLETE_RATE_LIMIT;
+  const downloadRateLimit = config.downloadRateLimitPer10m ?? DEFAULT_DOWNLOAD_RATE_LIMIT;
+  const cancelRateLimit = config.cancelRateLimitPer10m ?? DEFAULT_CANCEL_RATE_LIMIT;
+  const textRateLimit = config.textRateLimitPer10m ?? DEFAULT_TEXT_RATE_LIMIT;
+  const codeAttemptsRateLimit =
+    config.codeAttemptsRateLimitPer10m ?? DEFAULT_CODE_ATTEMPTS_RATE_LIMIT;
+  const globalCodeClaimsLimit =
+    config.globalCodeClaimsPer10m ?? DEFAULT_GLOBAL_CODE_CLAIMS_RATE_LIMIT;
+  const approveRateLimit = config.approveRateLimitPer10m ?? DEFAULT_APPROVE_RATE_LIMIT;
+  const codeHmacKey = config.codeHmacKey?.trim() ?? '';
   const ipHashPepper = config.ipHashPepper ?? '';
+
+  function isCodeFlowConfigured(): boolean {
+    return (
+      codeHmacKey.length >= MIN_CODE_HMAC_KEY_LENGTH &&
+      typeof config.repository.createCodeSession === 'function' &&
+      typeof config.repository.setCollectionCode === 'function' &&
+      typeof config.repository.claimCodeSession === 'function' &&
+      typeof config.repository.decideCodeClaim === 'function'
+    );
+  }
+
+  async function issueCollectionCodeWithRetry(
+    sessionId: string,
+    senderHash: string,
+    now: Date,
+  ): Promise<
+    | { readonly ok: true; readonly code: string; readonly expiresAt: string }
+    | { readonly ok: false; readonly response: Response }
+  > {
+    if (!config.repository.setCollectionCode) {
+      return {
+        ok: false,
+        response: errorResponse(
+          503,
+          'CODE_FLOW_NOT_CONFIGURED',
+          'Collection codes are temporarily unavailable.',
+        ),
+      };
+    }
+
+    const codeExpiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
+
+    for (let attempt = 1; attempt <= MAX_CODE_GENERATION_ATTEMPTS; attempt += 1) {
+      const candidateCode = generateCollectionCode();
+      const codeHash = await hmacSha256Hex(codeHmacKey, candidateCode);
+      try {
+        const result = await config.repository.setCollectionCode(
+          sessionId,
+          senderHash,
+          codeHash,
+          codeExpiresAt,
+        );
+        if (!result.ok) {
+          return {
+            ok: false,
+            response: errorResponse(
+              409,
+              result.error_code ?? 'INVALID_TRANSITION',
+              'Could not issue a collection code for this session.',
+            ),
+          };
+        }
+        return {
+          ok: true,
+          code: candidateCode,
+          expiresAt: result.expires_at ?? codeExpiresAt,
+        };
+      } catch (error) {
+        if (error instanceof CodeHashConflictError) {
+          continue; // Retry strictly on genuine sessions_code_hash_uidx conflict.
+        }
+        throw error;
+      }
+    }
+
+    return {
+      ok: false,
+      response: errorResponse(
+        503,
+        'SERVICE_UNAVAILABLE',
+        'Could not generate a unique collection code right now. Try again.',
+      ),
+    };
+  }
+  const trustedProxy = config.trustedProxy ?? {};
+
+  async function enforceRateLimit(
+    bucketKey: string,
+    limit: number,
+    windowSeconds: number,
+    message: string,
+    corsOrigin: string | null,
+  ): Promise<Response | null> {
+    const result = await config.repository.checkRateLimit(bucketKey, limit, windowSeconds);
+    if (!result.allowed) {
+      const response = errorResponse(429, 'RATE_LIMITED', message, corsOrigin);
+      response.headers.set('Retry-After', String(result.retry_after_seconds));
+      return response;
+    }
+    return null;
+  }
+
+  async function getIpHash(request: Request): Promise<string> {
+    return sha256Hex(`${ipHashPepper}:${resolveClientIp(request, trustedProxy)}`);
+  }
 
   return async function handleRequest(request: Request): Promise<Response> {
     const requestOrigin = request.headers.get('origin');
@@ -168,6 +340,26 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
           );
         }
 
+        const ipHash = await getIpHash(request);
+        const limited = await enforceRateLimit(
+          `session_create:${ipHash}`,
+          sessionCreateRateLimit,
+          RATE_LIMIT_WINDOW_SECONDS,
+          'Too many new sessions created. Wait a few minutes and try again.',
+          corsOrigin,
+        );
+        if (limited) return limited;
+
+        const activeCount = await config.repository.countActiveSessions();
+        if (activeCount >= maxActiveSessions) {
+          return errorResponse(
+            503,
+            'CAPACITY_REACHED',
+            'File Drop is temporarily busy. Try again in a few minutes.',
+            corsOrigin,
+          );
+        }
+
         const now = nowFn();
         const sessionId = crypto.randomUUID();
         const receiverSecret = generateOpaqueSecret();
@@ -202,6 +394,154 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
         );
       }
 
+      // -----------------------------------------------------------------------
+      // POST /sessions/code (phone creates upload-first code session)
+      // -----------------------------------------------------------------------
+      if (route.kind === 'create_code') {
+        if (!isCodeFlowConfigured()) {
+          return errorResponse(
+            503,
+            'CODE_FLOW_NOT_CONFIGURED',
+            'Collection codes are temporarily unavailable.',
+            corsOrigin,
+          );
+        }
+
+        const ipHash = await getIpHash(request);
+        const limited = await enforceRateLimit(
+          `session_create:${ipHash}`,
+          sessionCreateRateLimit,
+          RATE_LIMIT_WINDOW_SECONDS,
+          'Too many new sessions created. Wait a few minutes and try again.',
+          corsOrigin,
+        );
+        if (limited) return limited;
+
+        const activeCount = await config.repository.countActiveSessions();
+        if (activeCount >= maxActiveSessions) {
+          return errorResponse(
+            503,
+            'CAPACITY_REACHED',
+            'File Drop is temporarily busy. Try again in a few minutes.',
+            corsOrigin,
+          );
+        }
+
+        const now = nowFn();
+        const sessionId = crypto.randomUUID();
+        const senderSecret = generateOpaqueSecret();
+        const matchNumber = generateMatchNumber();
+        const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
+        const senderHash = await sha256Hex(senderSecret);
+
+        const created = await config.repository.createCodeSession!({
+          id: sessionId,
+          sender_hash: senderHash,
+          match_number: matchNumber,
+          expires_at: expiresAt,
+        });
+
+        return jsonResponse(
+          201,
+          {
+            id: created.id,
+            flow_type: 'code',
+            sender_secret: senderSecret,
+            match_number: created.match_number,
+            status: created.status,
+            expires_at: created.expires_at,
+          },
+          corsOrigin,
+        );
+      }
+
+      // -----------------------------------------------------------------------
+      // POST /sessions/claim (PC submits 6-digit collection code)
+      // -----------------------------------------------------------------------
+      if (route.kind === 'claim_code') {
+        if (!isCodeFlowConfigured()) {
+          return errorResponse(
+            503,
+            'CODE_FLOW_NOT_CONFIGURED',
+            'Collection codes are temporarily unavailable.',
+            corsOrigin,
+          );
+        }
+
+        const ipHash = await getIpHash(request);
+        const ipLimited = await enforceRateLimit(
+          `code_claim:${ipHash}`,
+          codeAttemptsRateLimit,
+          RATE_LIMIT_WINDOW_SECONDS,
+          'Too many code attempts. Wait a few minutes and try again.',
+          corsOrigin,
+        );
+        if (ipLimited) return ipLimited;
+
+        const globalLimited = await enforceRateLimit(
+          'global:code_claims',
+          globalCodeClaimsLimit,
+          RATE_LIMIT_WINDOW_SECONDS,
+          'Collection service is busy. Try again in a few minutes.',
+          corsOrigin,
+        );
+        if (globalLimited) return globalLimited;
+
+        const parsedBody = await parseOptionalJson(request);
+        if (!parsedBody.ok || typeof parsedBody.value !== 'object' || parsedBody.value === null) {
+          return errorResponse(
+            404,
+            'INVALID_OR_EXPIRED_CODE',
+            'This code is invalid, expired, or already used.',
+            corsOrigin,
+          );
+        }
+
+        const rawCode = (parsedBody.value as Record<string, unknown>)['code'];
+        if (typeof rawCode !== 'string' || !SIX_DIGIT_CODE_RE.test(rawCode.trim())) {
+          return errorResponse(
+            404,
+            'INVALID_OR_EXPIRED_CODE',
+            'This code is invalid, expired, or already used.',
+            corsOrigin,
+          );
+        }
+
+        const receiverSecret = generateOpaqueSecret();
+        const [codeHash, claimReceiverHash] = await Promise.all([
+          hmacSha256Hex(codeHmacKey, rawCode.trim()),
+          sha256Hex(receiverSecret),
+        ]);
+
+        const claim = await config.repository.claimCodeSession!(
+          codeHash,
+          claimReceiverHash,
+          APPROVAL_WINDOW_SECONDS,
+        );
+
+        if (!claim.ok || !claim.id) {
+          return errorResponse(
+            404,
+            'INVALID_OR_EXPIRED_CODE',
+            'This code is invalid, expired, or already used.',
+            corsOrigin,
+          );
+        }
+
+        return jsonResponse(
+          200,
+          {
+            id: claim.id,
+            receiver_secret: receiverSecret,
+            match_number: claim.match_number,
+            status: 'awaiting_approval',
+            claim_expires_at: claim.claim_expires_at,
+            expires_at: claim.expires_at,
+          },
+          corsOrigin,
+        );
+      }
+
       const sessionId = route.sessionId ?? '';
       if (!isValidUuid(sessionId)) {
         return errorResponse(
@@ -216,6 +556,16 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
       // POST /sessions/:id/join
       // -----------------------------------------------------------------------
       if (route.kind === 'join') {
+        const ipHash = await getIpHash(request);
+        const limited = await enforceRateLimit(
+          `join:${ipHash}`,
+          joinRateLimit,
+          RATE_LIMIT_WINDOW_SECONDS,
+          'Too many join attempts. Wait a few minutes and try again.',
+          corsOrigin,
+        );
+        if (limited) return limited;
+
         const parsedBody = await parseOptionalJson(request);
         if (!parsedBody.ok) {
           return errorResponse(
@@ -314,6 +664,66 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
       }
 
       const role = authenticateParticipant(session, secretHash);
+      const pendingClaimant = role === null && isPendingClaimant(session, secretHash);
+
+      // Pending claimant may ONLY read GET /sessions/:id in awaiting_approval state
+      // with zero access to filename, size, text_body, or download-url.
+      if (pendingClaimant && route.kind === 'status') {
+        const ipHash = await getIpHash(request);
+        const ipLimited = await enforceRateLimit(
+          `status_ip:${ipHash}`,
+          statusIpRateLimit,
+          RATE_LIMIT_WINDOW_SECONDS,
+          'Too many status requests. Slow down and try again shortly.',
+          corsOrigin,
+        );
+        if (ipLimited) return ipLimited;
+
+        const now = nowFn();
+        const expired =
+          new Date(session.expires_at).getTime() <= now.getTime() ||
+          (Boolean(session.claim_expires_at) &&
+            new Date(session.claim_expires_at ?? '').getTime() <= now.getTime());
+        if (expired) {
+          await config.repository.expireSessionIfOverdue(sessionId);
+          return jsonResponse(
+            200,
+            {
+              id: session.id,
+              role: 'receiver',
+              status: 'expired',
+              match_number: session.match_number,
+              expires_at: session.expires_at,
+              claim_expires_at: null,
+              phone_connected: true,
+              can_download: false,
+              file: null,
+              text_body: null,
+              text_kind: null,
+            },
+            corsOrigin,
+          );
+        }
+
+        return jsonResponse(
+          200,
+          {
+            id: session.id,
+            role: 'receiver',
+            status: 'awaiting_approval',
+            match_number: session.match_number,
+            expires_at: session.expires_at,
+            claim_expires_at: session.claim_expires_at ?? null,
+            phone_connected: true,
+            can_download: false,
+            file: null,
+            text_body: null,
+            text_kind: null,
+          },
+          corsOrigin,
+        );
+      }
+
       if (!role) {
         return errorResponse(401, 'UNAUTHORIZED', 'Session credentials are invalid.', corsOrigin);
       }
@@ -324,6 +734,25 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
       // GET /sessions/:id
       // -----------------------------------------------------------------------
       if (route.kind === 'status') {
+        const ipHash = await getIpHash(request);
+        const ipLimited = await enforceRateLimit(
+          `status_ip:${ipHash}`,
+          statusIpRateLimit,
+          RATE_LIMIT_WINDOW_SECONDS,
+          'Too many status requests. Slow down and try again shortly.',
+          corsOrigin,
+        );
+        if (ipLimited) return ipLimited;
+
+        const sessionLimited = await enforceRateLimit(
+          `status_session:${sessionId}`,
+          statusSessionRateLimit,
+          RATE_LIMIT_WINDOW_SECONDS,
+          'Too many status checks for this session. Slow down and try again.',
+          corsOrigin,
+        );
+        if (sessionLimited) return sessionLimited;
+
         let current = session;
         if (
           new Date(session.expires_at).getTime() <= now.getTime() &&
@@ -336,6 +765,316 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
         }
 
         return jsonResponse(200, buildRoleStatusPayload(current, role, now), corsOrigin);
+      }
+
+      // -----------------------------------------------------------------------
+      // POST /sessions/:id/text (sender only — plain text, http/https link, or code)
+      // -----------------------------------------------------------------------
+      if (route.kind === 'text') {
+        const ipHash = await getIpHash(request);
+        const limited = await enforceRateLimit(
+          `text:${ipHash}`,
+          textRateLimit,
+          RATE_LIMIT_WINDOW_SECONDS,
+          'Too many text submissions. Wait a few minutes and try again.',
+          corsOrigin,
+        );
+        if (limited) return limited;
+
+        if (role !== 'sender') {
+          return errorResponse(
+            403,
+            'FORBIDDEN',
+            'Only the paired sender can submit text.',
+            corsOrigin,
+          );
+        }
+
+        if (!uploadsEnabled) {
+          return errorResponse(
+            503,
+            'UPLOADS_DISABLED',
+            'Transfers are temporarily turned off. Try again later.',
+            corsOrigin,
+          );
+        }
+
+        if (session.status === 'cancelled') {
+          return errorResponse(409, 'SESSION_CANCELLED', 'This session was cancelled.', corsOrigin);
+        }
+
+        if (
+          session.status === 'expired' ||
+          new Date(session.expires_at).getTime() <= now.getTime()
+        ) {
+          await config.repository.expireSessionIfOverdue(sessionId);
+          return errorResponse(
+            410,
+            'SESSION_EXPIRED',
+            'This session has expired. Create a new QR code on the computer.',
+            corsOrigin,
+          );
+        }
+
+        if (session.status === 'ready') {
+          return errorResponse(
+            409,
+            'SESSION_ALREADY_READY',
+            'Content has already been submitted for this session.',
+            corsOrigin,
+          );
+        }
+
+        if (session.status !== 'joined') {
+          return errorResponse(
+            409,
+            'INVALID_TRANSITION',
+            'This session cannot accept text right now.',
+            corsOrigin,
+          );
+        }
+
+        const contentLengthHeader = Number(request.headers.get('content-length'));
+        if (Number.isFinite(contentLengthHeader) && contentLengthHeader > MAX_TEXT_BODY_BYTES) {
+          return errorResponse(
+            413,
+            'PAYLOAD_TOO_LARGE',
+            'Text payload exceeds the maximum allowed size.',
+            corsOrigin,
+          );
+        }
+
+        const rawBody = await request.text();
+        if (new TextEncoder().encode(rawBody).byteLength > MAX_TEXT_BODY_BYTES) {
+          return errorResponse(
+            413,
+            'PAYLOAD_TOO_LARGE',
+            'Text payload exceeds the maximum allowed size.',
+            corsOrigin,
+          );
+        }
+
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawBody) as unknown;
+        } catch {
+          return errorResponse(
+            400,
+            'MALFORMED_JSON',
+            'Request body must be valid JSON.',
+            corsOrigin,
+          );
+        }
+
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+          return errorResponse(
+            400,
+            'MALFORMED_JSON',
+            'Request body must be a JSON object with text_kind and text_body.',
+            corsOrigin,
+          );
+        }
+
+        const bodyObj = parsed as Record<string, unknown>;
+        const validation = validateServerTextSubmission(bodyObj['text_kind'], bodyObj['text_body']);
+        if (!validation.ok) {
+          return errorResponse(validation.status, validation.code, validation.message, corsOrigin);
+        }
+
+        const transition = await config.repository.transitionSession(
+          sessionId,
+          'sender',
+          secretHash,
+          'ready',
+          {
+            text_body: validation.textBody,
+            text_kind: validation.textKind,
+          },
+        );
+
+        if (!transition.ok) {
+          if (transition.error_code === 'SESSION_EXPIRED') {
+            return errorResponse(410, 'SESSION_EXPIRED', 'This session has expired.', corsOrigin);
+          }
+          if (transition.error_code === 'SESSION_CANCELLED') {
+            return errorResponse(
+              409,
+              'SESSION_CANCELLED',
+              'This session was cancelled.',
+              corsOrigin,
+            );
+          }
+          return errorResponse(
+            409,
+            'INVALID_TRANSITION',
+            'Could not save text for this session.',
+            corsOrigin,
+          );
+        }
+
+        let collectionCode: string | undefined;
+        let finalExpiresAt = transition.expires_at ?? session.expires_at;
+        if (session.flow_type === 'code') {
+          const issued = await issueCollectionCodeWithRetry(sessionId, secretHash, now);
+          if (!issued.ok) {
+            return errorResponse(
+              issued.response.status,
+              ((await issued.response.json()) as { error: string; message: string }).error,
+              'Could not generate a unique collection code right now. Try again.',
+              corsOrigin,
+            );
+          }
+          collectionCode = issued.code;
+          finalExpiresAt = issued.expiresAt;
+        }
+
+        return jsonResponse(
+          200,
+          {
+            id: sessionId,
+            status: 'ready',
+            text_kind: validation.textKind,
+            char_count: validation.charCount,
+            ...(collectionCode ? { collection_code: collectionCode } : {}),
+            expires_at: finalExpiresAt,
+          },
+          corsOrigin,
+        );
+      }
+
+      // -----------------------------------------------------------------------
+      // POST /sessions/:id/approve (code-flow sender approves or rejects claim)
+      // -----------------------------------------------------------------------
+      if (route.kind === 'approve') {
+        if (!isCodeFlowConfigured()) {
+          return errorResponse(
+            503,
+            'CODE_FLOW_NOT_CONFIGURED',
+            'Collection codes are temporarily unavailable.',
+            corsOrigin,
+          );
+        }
+
+        const ipHash = await getIpHash(request);
+        const limited = await enforceRateLimit(
+          `approve:${ipHash}`,
+          approveRateLimit,
+          RATE_LIMIT_WINDOW_SECONDS,
+          'Too many approval requests. Wait a moment and try again.',
+          corsOrigin,
+        );
+        if (limited) return limited;
+
+        if (role !== 'sender' || session.flow_type !== 'code') {
+          return errorResponse(
+            403,
+            'FORBIDDEN',
+            'Only the uploading phone can approve or reject a claim.',
+            corsOrigin,
+          );
+        }
+
+        const parsedBody = await parseOptionalJson(request);
+        if (!parsedBody.ok || typeof parsedBody.value !== 'object' || parsedBody.value === null) {
+          return errorResponse(
+            400,
+            'MALFORMED_JSON',
+            'Request body must contain decision: "approve" or "reject".',
+            corsOrigin,
+          );
+        }
+
+        const decision = (parsedBody.value as Record<string, unknown>)['decision'];
+        if (decision !== 'approve' && decision !== 'reject') {
+          return errorResponse(
+            400,
+            'INVALID_DECISION',
+            'Decision must be "approve" or "reject".',
+            corsOrigin,
+          );
+        }
+
+        const result = await config.repository.decideCodeClaim!(sessionId, secretHash, decision);
+        if (!result.ok) {
+          if (result.error_code === 'CLAIM_EXPIRED') {
+            let fileDeleted = false;
+            try {
+              await purgeSessionStorageObjects(config.storage, sessionId, [
+                result.previous_file_path,
+                session.file_path,
+              ]);
+              await config.repository.markStorageDeleted(sessionId);
+              fileDeleted = true;
+            } catch {
+              fileDeleted = false;
+            }
+            return jsonResponse(
+              410,
+              {
+                error: 'CLAIM_EXPIRED',
+                message: 'The approval window expired and this session was closed.',
+                status: 'expired',
+                file_deleted: fileDeleted,
+                deletion_status: fileDeleted ? 'deleted' : 'pending_cleanup',
+              },
+              corsOrigin,
+            );
+          }
+
+          if (result.error_code === 'FORBIDDEN') {
+            return errorResponse(
+              403,
+              'FORBIDDEN',
+              'Only the uploading phone can approve or reject a claim.',
+              corsOrigin,
+            );
+          }
+
+          return errorResponse(
+            409,
+            'INVALID_TRANSITION',
+            'There is no pending claim to approve or reject.',
+            corsOrigin,
+          );
+        }
+
+        if (decision === 'reject') {
+          let fileDeleted = false;
+          try {
+            await purgeSessionStorageObjects(config.storage, sessionId, [
+              result.previous_file_path,
+              session.file_path,
+            ]);
+            await config.repository.markStorageDeleted(sessionId);
+            fileDeleted = true;
+          } catch {
+            fileDeleted = false;
+          }
+
+          return jsonResponse(
+            200,
+            {
+              id: sessionId,
+              status: 'cancelled',
+              decision: 'reject',
+              file_deleted: fileDeleted,
+              deletion_status: fileDeleted ? 'deleted' : 'pending_cleanup',
+              expires_at: result.expires_at ?? session.expires_at,
+            },
+            corsOrigin,
+          );
+        }
+
+        return jsonResponse(
+          200,
+          {
+            id: sessionId,
+            status: 'ready',
+            decision: 'approve',
+            expires_at: result.expires_at ?? session.expires_at,
+          },
+          corsOrigin,
+        );
       }
 
       // -----------------------------------------------------------------------
@@ -408,23 +1147,25 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
           return errorResponse(meta.status, meta.code, meta.message, corsOrigin);
         }
 
-        // Enforce per-IP upload rate limit using a hashed bucket key (never raw IP).
-        const ipHash = await sha256Hex(`${ipHashPepper}:${readClientIp(request)}`);
-        const rateLimit = await config.repository.checkRateLimit(
+        // Enforce per-IP upload rate limit and global daily upload cap (never raw IP).
+        const ipHash = await getIpHash(request);
+        const ipLimited = await enforceRateLimit(
           `upload:${ipHash}`,
           uploadRateLimitPer10m,
           RATE_LIMIT_WINDOW_SECONDS,
+          'Too many upload requests. Wait a few minutes and try again.',
+          corsOrigin,
         );
-        if (!rateLimit.allowed) {
-          const response = errorResponse(
-            429,
-            'RATE_LIMITED',
-            'Too many upload requests. Wait a few minutes and try again.',
-            corsOrigin,
-          );
-          response.headers.set('Retry-After', String(rateLimit.retry_after_seconds));
-          return response;
-        }
+        if (ipLimited) return ipLimited;
+
+        const dailyLimited = await enforceRateLimit(
+          'global:daily_uploads',
+          globalDailyUploadCap,
+          DAILY_WINDOW_SECONDS,
+          'Daily upload capacity reached. Try again tomorrow.',
+          corsOrigin,
+        );
+        if (dailyLimited) return dailyLimited;
 
         // Enforce global storage cap.
         const currentBytes = await config.repository.getActiveStorageBytes();
@@ -498,6 +1239,16 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
       // POST /sessions/:id/complete (sender only)
       // -----------------------------------------------------------------------
       if (route.kind === 'complete') {
+        const ipHash = await getIpHash(request);
+        const limited = await enforceRateLimit(
+          `complete:${ipHash}`,
+          completeRateLimit,
+          RATE_LIMIT_WINDOW_SECONDS,
+          'Too many upload completion requests. Wait a few minutes and try again.',
+          corsOrigin,
+        );
+        if (limited) return limited;
+
         if (role !== 'sender') {
           return errorResponse(
             403,
@@ -647,6 +1398,26 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
           );
         }
 
+        let collectionCode: string | undefined;
+        let finalExpiresAt = transition.expires_at ?? session.expires_at;
+        if (session.flow_type === 'code') {
+          const issued = await issueCollectionCodeWithRetry(sessionId, secretHash, now);
+          if (!issued.ok) {
+            const errPayload = (await issued.response.json()) as {
+              error: string;
+              message: string;
+            };
+            return errorResponse(
+              issued.response.status,
+              errPayload.error,
+              errPayload.message,
+              corsOrigin,
+            );
+          }
+          collectionCode = issued.code;
+          finalExpiresAt = issued.expiresAt;
+        }
+
         return jsonResponse(
           200,
           {
@@ -657,7 +1428,8 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
               size: inspection.actualSize,
               mime_type: inspection.verifiedMimeType,
             },
-            expires_at: transition.expires_at ?? session.expires_at,
+            ...(collectionCode ? { collection_code: collectionCode } : {}),
+            expires_at: finalExpiresAt,
           },
           corsOrigin,
         );
@@ -667,6 +1439,16 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
       // GET /sessions/:id/download-url (receiver only)
       // -----------------------------------------------------------------------
       if (route.kind === 'download_url') {
+        const ipHash = await getIpHash(request);
+        const limited = await enforceRateLimit(
+          `download:${ipHash}`,
+          downloadRateLimit,
+          RATE_LIMIT_WINDOW_SECONDS,
+          'Too many download link requests. Wait a few minutes and try again.',
+          corsOrigin,
+        );
+        if (limited) return limited;
+
         if (role !== 'receiver') {
           return errorResponse(
             403,
@@ -733,6 +1515,16 @@ export function createSessionsHandler(config: SessionsHandlerConfig) {
       // DELETE /sessions/:id (idempotent cancel / receiver done + explicit deletion result)
       // -----------------------------------------------------------------------
       if (route.kind === 'cancel') {
+        const ipHash = await getIpHash(request);
+        const limited = await enforceRateLimit(
+          `cancel:${ipHash}`,
+          cancelRateLimit,
+          RATE_LIMIT_WINDOW_SECONDS,
+          'Too many cancel requests. Wait a few minutes and try again.',
+          corsOrigin,
+        );
+        if (limited) return limited;
+
         if (
           session.status === 'cancelled' ||
           session.status === 'done' ||

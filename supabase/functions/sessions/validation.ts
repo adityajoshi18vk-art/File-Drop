@@ -31,9 +31,6 @@ export function extractBearerToken(request: Request): BearerParseResult {
 export type JsonParseResult =
   { readonly ok: true; readonly value: unknown } | { readonly ok: false };
 
-/**
- * Safely parses an optional JSON request body. Empty bodies succeed with `null`.
- */
 export async function parseOptionalJson(request: Request): Promise<JsonParseResult> {
   const raw = await request.text();
   if (raw.trim().length === 0) {
@@ -51,22 +48,21 @@ export async function parseOptionalJson(request: Request): Promise<JsonParseResu
 export interface ParsedRoute {
   readonly kind:
     | 'create'
+    | 'create_code'
+    | 'claim_code'
     | 'join'
     | 'status'
     | 'cancel'
     | 'upload_url'
     | 'complete'
     | 'download_url'
+    | 'text'
+    | 'approve'
     | 'not_found'
     | 'method_not_allowed';
   readonly sessionId?: string;
 }
 
-/**
- * Extracts the sessions route relative to `/sessions` whether invoked directly
- * (`/sessions`, `/sessions/:id/join`) or behind Supabase's function prefix
- * (`/functions/v1/sessions`, `/functions/v1/sessions/:id/join`).
- */
 export function parseSessionsRoute(method: string, pathname: string): ParsedRoute {
   const normalized = pathname.replace(/\/+$/g, '') || '/';
   const marker = '/sessions';
@@ -80,9 +76,15 @@ export function parseSessionsRoute(method: string, pathname: string): ParsedRout
 
   const segments = subPath.split('/').filter(Boolean);
   if (segments.length === 1) {
-    const sessionId = segments[0] ?? '';
-    if (method === 'GET') return { kind: 'status', sessionId };
-    if (method === 'DELETE') return { kind: 'cancel', sessionId };
+    const seg = segments[0] ?? '';
+    if (seg === 'code') {
+      return method === 'POST' ? { kind: 'create_code' } : { kind: 'method_not_allowed' };
+    }
+    if (seg === 'claim') {
+      return method === 'POST' ? { kind: 'claim_code' } : { kind: 'method_not_allowed' };
+    }
+    if (method === 'GET') return { kind: 'status', sessionId: seg };
+    if (method === 'DELETE') return { kind: 'cancel', sessionId: seg };
     return { kind: 'method_not_allowed' };
   }
 
@@ -103,6 +105,12 @@ export function parseSessionsRoute(method: string, pathname: string): ParsedRout
       return method === 'GET'
         ? { kind: 'download_url', sessionId }
         : { kind: 'method_not_allowed' };
+    }
+    if (action === 'text') {
+      return method === 'POST' ? { kind: 'text', sessionId } : { kind: 'method_not_allowed' };
+    }
+    if (action === 'approve') {
+      return method === 'POST' ? { kind: 'approve', sessionId } : { kind: 'method_not_allowed' };
     }
   }
 

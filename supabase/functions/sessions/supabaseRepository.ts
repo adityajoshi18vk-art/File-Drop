@@ -1,16 +1,21 @@
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2';
-import type {
-  CreateSessionInput,
-  JoinSessionResult,
-  RateLimitResult,
-  SessionRecord,
-  SessionRepository,
-  SessionRole,
-  SignedUploadResult,
-  StorageAdapter,
-  StorageObjectMetadata,
-  TransitionPayload,
-  TransitionResult,
+import {
+  CodeHashConflictError,
+  type ClaimCodeResult,
+  type CreateCodeSessionInput,
+  type CreateSessionInput,
+  type DecideClaimResult,
+  type JoinSessionResult,
+  type RateLimitResult,
+  type SessionRecord,
+  type SessionRepository,
+  type SessionRole,
+  type SetCodeResult,
+  type SignedUploadResult,
+  type StorageAdapter,
+  type StorageObjectMetadata,
+  type TransitionPayload,
+  type TransitionResult,
 } from './types.ts';
 
 /**
@@ -46,6 +51,9 @@ function createAdminClient(supabaseUrl: string, serverKey: string): SupabaseClie
   });
 }
 
+const SESSION_SELECT_COLUMNS =
+  'id, flow_type, receiver_hash, join_hash, sender_hash, code_hash, claim_receiver_hash, claim_expires_at, code_issued_at, match_number, status, file_path, file_name, file_size, mime_type, text_body, text_kind, created_at, expires_at';
+
 export function createSupabaseRepository(
   supabaseUrl: string,
   serverKey: string,
@@ -58,15 +66,14 @@ export function createSupabaseRepository(
         .from('sessions')
         .insert({
           id: input.id,
+          flow_type: 'qr',
           receiver_hash: input.receiver_hash,
           join_hash: input.join_hash,
           match_number: input.match_number,
           status: 'waiting',
           expires_at: input.expires_at,
         })
-        .select(
-          'id, receiver_hash, join_hash, sender_hash, match_number, status, file_path, file_name, file_size, mime_type, text_body, created_at, expires_at',
-        )
+        .select(SESSION_SELECT_COLUMNS)
         .single();
 
       if (error || !data) {
@@ -76,12 +83,32 @@ export function createSupabaseRepository(
       return data as SessionRecord;
     },
 
+    async createCodeSession(input: CreateCodeSessionInput): Promise<SessionRecord> {
+      const { data, error } = await client
+        .from('sessions')
+        .insert({
+          id: input.id,
+          flow_type: 'code',
+          receiver_hash: null,
+          sender_hash: input.sender_hash,
+          match_number: input.match_number,
+          status: 'joined',
+          expires_at: input.expires_at,
+        })
+        .select(SESSION_SELECT_COLUMNS)
+        .single();
+
+      if (error || !data) {
+        throw new Error('Database code session insert failed.');
+      }
+
+      return data as SessionRecord;
+    },
+
     async getSessionById(sessionId: string): Promise<SessionRecord | null> {
       const { data, error } = await client
         .from('sessions')
-        .select(
-          'id, receiver_hash, join_hash, sender_hash, match_number, status, file_path, file_name, file_size, mime_type, text_body, created_at, expires_at',
-        )
+        .select(SESSION_SELECT_COLUMNS)
         .eq('id', sessionId)
         .maybeSingle();
 
@@ -110,6 +137,72 @@ export function createSupabaseRepository(
       return data[0] as JoinSessionResult;
     },
 
+    async setCollectionCode(
+      sessionId: string,
+      senderHash: string,
+      codeHash: string,
+      expiresAt: string,
+    ): Promise<SetCodeResult> {
+      const { data, error } = await client.rpc('set_session_collection_code', {
+        p_session_id: sessionId,
+        p_sender_hash: senderHash,
+        p_code_hash: codeHash,
+        p_expires_at: expiresAt,
+      });
+
+      if (error) {
+        // Retry strictly on genuine unique constraint conflict for sessions_code_hash_uidx.
+        const errCode = (error as { code?: string }).code;
+        const errMessage = `${error.message ?? ''} ${(error as { details?: string }).details ?? ''}`;
+        if (errCode === '23505' && errMessage.includes('sessions_code_hash_uidx')) {
+          throw new CodeHashConflictError();
+        }
+        throw new Error('Database set collection code RPC failed.');
+      }
+
+      if (!Array.isArray(data) || data.length === 0) {
+        throw new Error('Database set collection code RPC returned empty.');
+      }
+
+      return data[0] as SetCodeResult;
+    },
+
+    async claimCodeSession(
+      codeHash: string,
+      claimReceiverHash: string,
+      approvalWindowSeconds: number,
+    ): Promise<ClaimCodeResult> {
+      const { data, error } = await client.rpc('claim_code_session', {
+        p_code_hash: codeHash,
+        p_claim_receiver_hash: claimReceiverHash,
+        p_approval_window_seconds: approvalWindowSeconds,
+      });
+
+      if (error || !Array.isArray(data) || data.length === 0) {
+        throw new Error('Database claim code RPC failed.');
+      }
+
+      return data[0] as ClaimCodeResult;
+    },
+
+    async decideCodeClaim(
+      sessionId: string,
+      senderHash: string,
+      decision: 'approve' | 'reject',
+    ): Promise<DecideClaimResult> {
+      const { data, error } = await client.rpc('decide_code_claim', {
+        p_session_id: sessionId,
+        p_sender_hash: senderHash,
+        p_decision: decision,
+      });
+
+      if (error || !Array.isArray(data) || data.length === 0) {
+        throw new Error('Database decide claim RPC failed.');
+      }
+
+      return data[0] as DecideClaimResult;
+    },
+
     async transitionSession(
       sessionId: string,
       actorRole: SessionRole,
@@ -127,6 +220,7 @@ export function createSupabaseRepository(
         p_file_size: payload?.file_size ?? null,
         p_mime_type: payload?.mime_type ?? null,
         p_text_body: payload?.text_body ?? null,
+        p_text_kind: payload?.text_kind ?? null,
       });
 
       if (error || !Array.isArray(data) || data.length === 0) {
@@ -139,13 +233,22 @@ export function createSupabaseRepository(
     async expireSessionIfOverdue(sessionId: string): Promise<SessionRecord | null> {
       const { data, error } = await client
         .from('sessions')
-        .update({ status: 'expired', completed_at: new Date().toISOString(), join_hash: null })
+        .update({
+          status: 'expired',
+          completed_at: new Date().toISOString(),
+          join_hash: null,
+          code_hash: null,
+          claim_receiver_hash: null,
+          claim_expires_at: null,
+          text_body: null,
+          text_kind: null,
+        })
         .eq('id', sessionId)
-        .in('status', ['waiting', 'joined', 'uploading', 'ready'])
-        .lte('expires_at', new Date().toISOString())
-        .select(
-          'id, receiver_hash, join_hash, sender_hash, match_number, status, file_path, file_name, file_size, mime_type, text_body, created_at, expires_at',
+        .in('status', ['waiting', 'joined', 'uploading', 'ready', 'awaiting_approval'])
+        .or(
+          `expires_at.lte.${new Date().toISOString()},claim_expires_at.lte.${new Date().toISOString()}`,
         )
+        .select(SESSION_SELECT_COLUMNS)
         .maybeSingle();
 
       if (error) {
@@ -169,6 +272,14 @@ export function createSupabaseRepository(
       const { data, error } = await client.rpc('get_active_storage_bytes');
       if (error) {
         throw new Error('Database storage cap check failed.');
+      }
+      return typeof data === 'number' ? data : Number(data ?? 0);
+    },
+
+    async countActiveSessions(): Promise<number> {
+      const { data, error } = await client.rpc('count_active_sessions');
+      if (error) {
+        throw new Error('Database active session count failed.');
       }
       return typeof data === 'number' ? data : Number(data ?? 0);
     },

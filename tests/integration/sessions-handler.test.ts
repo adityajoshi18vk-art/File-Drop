@@ -138,7 +138,7 @@ function createInMemoryRepository(now: () => Date): {
       }
       const authorized =
         actorRole === 'receiver'
-          ? constantTimeEqual(record.receiver_hash, actorHash)
+          ? record.receiver_hash !== null && constantTimeEqual(record.receiver_hash, actorHash)
           : record.sender_hash !== null && constantTimeEqual(record.sender_hash, actorHash);
       if (!authorized) {
         return {
@@ -204,6 +204,10 @@ function createInMemoryRepository(now: () => Date): {
     },
 
     async getActiveStorageBytes(): Promise<number> {
+      return 0;
+    },
+
+    async countActiveSessions(): Promise<number> {
       return 0;
     },
 
@@ -278,7 +282,7 @@ describe('sessions Edge Function handler', () => {
     const { res, body } = await createSession(handler);
 
     expect(res.status).toBe(201);
-    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(res.headers.get('cache-control')).toContain('no-store');
     expect(res.headers.get('access-control-allow-origin')).toBe('http://localhost:5173');
     expect(body.receiver_secret.length).toBeGreaterThanOrEqual(43);
     expect(body.join_token.length).toBeGreaterThanOrEqual(43);

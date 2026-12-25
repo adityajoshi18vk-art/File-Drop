@@ -36,8 +36,10 @@ import {
   completeUpload,
   joinSession,
   requestUploadUrl,
+  submitTextSnippet,
   uploadFileDirect,
   type SessionStatusResponse,
+  type TextKind,
 } from '../services/sessionsApi';
 import { formatMatchNumber, parseAndStripJoinLink } from '../utils/qrLink';
 import type { ComposeMode, PreviewFile } from '../types/transfer';
@@ -63,9 +65,11 @@ export function SendComposePage() {
     nextStep: string;
   } | null>(null);
   const [mode, setMode] = useState<ComposeMode>('file');
+  const [textKind, setTextKind] = useState<TextKind>('plain');
   const [selectedFile, setSelectedFile] = useState<PreviewFile | null>(null);
   const [rawFile, setRawFile] = useState<File | null>(null);
   const [snippet, setSnippet] = useState<string>('');
+  const [textSent, setTextSent] = useState(false);
   const [validationError, setValidationError] = useState<ValidationFailure | null>(null);
   const [uploadStage, setUploadStage] = useState<UploadStage>('idle');
   const [uploadPercent, setUploadPercent] = useState(0);
@@ -345,15 +349,42 @@ export function SendComposePage() {
         return;
       }
 
-      const textResult = validateTextSnippet(snippet);
+      const textResult = validateTextSnippet(snippet, textKind);
       if (!textResult.ok) {
         setValidationError(textResult);
         return;
       }
+      if (!session || !runtime.ok) {
+        setBackendNotice('Backend API configuration is missing. Could not send text.');
+        return;
+      }
       setValidationError(null);
-      setBackendNotice(
-        'Your text snippet passed local checks. Text snippet submission is added in the next phase.',
-      );
+      try {
+        await submitTextSnippet(
+          { apiBaseUrl: runtime.config.apiBaseUrl },
+          session.id,
+          session.senderSecret,
+          textKind,
+          textResult.text,
+        );
+        setTextSent(true);
+      } catch (error) {
+        if (error instanceof ApiError) {
+          if (error.code === 'SESSION_EXPIRED') {
+            clearSenderSession();
+            navigate('/error?type=expired');
+            return;
+          }
+          if (error.code === 'SESSION_CANCELLED') {
+            clearSenderSession();
+            navigate('/error?type=cancelled');
+            return;
+          }
+          setBackendNotice(error.message);
+        } else {
+          setBackendNotice('Could not send text. Check your connection and try again.');
+        }
+      }
     });
   }
 
@@ -457,13 +488,13 @@ export function SendComposePage() {
 
   const formattedMatch = formatMatchNumber(session.matchNumber);
 
-  if (uploadStage === 'done' && selectedFile) {
+  if ((uploadStage === 'done' && selectedFile) || textSent) {
     return (
       <AppShell backTo="/" showHost>
         <div className="flex flex-col gap-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <StatusIndicator tone="accent" icon={<FileUp className="h-4 w-4" strokeWidth={1.75} />}>
-              File sent
+              {textSent ? 'Text sent' : 'File sent'}
             </StatusIndicator>
             <Countdown
               secondsRemaining={600}
@@ -476,13 +507,15 @@ export function SendComposePage() {
             <div className="flex flex-col gap-5">
               <div>
                 <h1 className="text-2xl font-semibold tracking-tight text-ink">
-                  File is ready on the computer
+                  {textSent ? 'Text is ready on the computer' : 'File is ready on the computer'}
                 </h1>
                 <p className="mt-2 text-base leading-6 text-ink-muted">
-                  Download it on the computer, then tap Done there to delete it from the server.
+                  {textSent
+                    ? 'Copy or open it on the computer, then tap Done there to delete it from the database.'
+                    : 'Download it on the computer, then tap Done there to delete it from the server.'}
                 </p>
               </div>
-              <FileDetails file={selectedFile} />
+              {selectedFile && !textSent ? <FileDetails file={selectedFile} /> : null}
               <LinkButton to="/" variant="secondary" size="lg" fullWidth>
                 Done on this phone
               </LinkButton>
@@ -606,34 +639,102 @@ export function SendComposePage() {
                     hasError={validationError !== null}
                   />
                 ) : (
-                  <div className="flex flex-col gap-2">
+                  <div className="flex flex-col gap-3">
+                    <div
+                      role="radiogroup"
+                      aria-label="Text content type"
+                      className="grid grid-cols-3 gap-2"
+                    >
+                      {(
+                        [
+                          { id: 'plain', label: 'Plain text' },
+                          { id: 'link', label: 'Link' },
+                          { id: 'code', label: 'Code snippet' },
+                        ] as const
+                      ).map((option) => (
+                        <button
+                          key={option.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={textKind === option.id}
+                          onClick={() => {
+                            setTextKind(option.id);
+                            if (validationError) setValidationError(null);
+                            if (backendNotice) setBackendNotice(null);
+                          }}
+                          className={`min-h-10 rounded-[10px] border px-3 text-sm font-medium transition-colors cursor-pointer ${
+                            textKind === option.id
+                              ? 'border-accent bg-accent-soft text-accent'
+                              : 'border-line bg-canvas text-ink-muted hover:border-line-strong hover:text-ink'
+                          }`}
+                        >
+                          {option.label}
+                        </button>
+                      ))}
+                    </div>
+
                     <div className="flex items-baseline justify-between gap-2">
                       <label htmlFor={textInputId} className="text-base font-medium text-ink">
-                        Text, link, or code snippet
+                        {textKind === 'link'
+                          ? 'HTTP or HTTPS link'
+                          : textKind === 'code'
+                            ? 'C / C++ code snippet'
+                            : 'Plain text'}
                       </label>
                       <span className="tabular-nums text-sm text-ink-muted">
-                        {snippet.length.toLocaleString()} /{' '}
+                        {Array.from(snippet).length.toLocaleString()} /{' '}
                         {MAX_TEXT_SNIPPET_LENGTH.toLocaleString()}
                       </span>
                     </div>
-                    <textarea
-                      id={textInputId}
-                      rows={6}
-                      value={snippet}
-                      disabled={submitGuard.isSubmitting}
-                      onChange={(event) => {
-                        setSnippet(event.target.value);
-                        if (validationError) setValidationError(null);
-                        if (backendNotice) setBackendNotice(null);
-                      }}
-                      aria-invalid={validationError ? true : undefined}
-                      aria-describedby={validationError ? errorBoxId : undefined}
-                      placeholder="Paste a link or code snippet"
-                      className="w-full rounded-[10px] border border-line bg-canvas p-4 font-mono text-sm leading-6 text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none disabled:opacity-60"
-                    />
+
+                    {textKind === 'link' ? (
+                      <input
+                        id={textInputId}
+                        type="url"
+                        value={snippet}
+                        disabled={submitGuard.isSubmitting}
+                        onChange={(event) => {
+                          setSnippet(event.target.value);
+                          if (validationError) setValidationError(null);
+                          if (backendNotice) setBackendNotice(null);
+                        }}
+                        aria-invalid={validationError ? true : undefined}
+                        aria-describedby={validationError ? errorBoxId : undefined}
+                        placeholder="https://example.com/resource"
+                        className="min-h-12 w-full rounded-[10px] border border-line bg-canvas px-4 text-base text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none disabled:opacity-60"
+                      />
+                    ) : (
+                      <textarea
+                        id={textInputId}
+                        rows={textKind === 'code' ? 8 : 6}
+                        value={snippet}
+                        disabled={submitGuard.isSubmitting}
+                        spellCheck={textKind !== 'code'}
+                        autoCapitalize={textKind === 'code' ? 'off' : undefined}
+                        autoCorrect={textKind === 'code' ? 'off' : undefined}
+                        onChange={(event) => {
+                          setSnippet(event.target.value);
+                          if (validationError) setValidationError(null);
+                          if (backendNotice) setBackendNotice(null);
+                        }}
+                        aria-invalid={validationError ? true : undefined}
+                        aria-describedby={validationError ? errorBoxId : undefined}
+                        placeholder={
+                          textKind === 'code'
+                            ? '#include <iostream>\nint main() {\n    return 0;\n}'
+                            : 'Paste or type plain text'
+                        }
+                        className={`w-full rounded-[10px] border border-line bg-canvas p-4 leading-6 text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none disabled:opacity-60 ${
+                          textKind === 'code' ? 'font-mono text-sm whitespace-pre' : 'text-base'
+                        }`}
+                      />
+                    )}
                     <p className="text-sm leading-5 text-ink-muted">
-                      Displayed as plain text on the computer. Do not paste passwords or private
-                      keys.
+                      {textKind === 'link'
+                        ? 'Only http:// and https:// links are allowed. Links never open automatically.'
+                        : textKind === 'code'
+                          ? 'Whitespace, indentation, and symbols are preserved verbatim.'
+                          : 'Rendered as plain text. Do not paste passwords or private keys.'}
                     </p>
                   </div>
                 )}

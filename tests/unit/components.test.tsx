@@ -116,8 +116,8 @@ describe('UploadProgress states', () => {
     expect(screen.getByText('No upload in progress')).toBeInTheDocument();
 
     rerender(<UploadProgress status="uploading" percent={42} onCancel={onCancel} />);
-    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '42');
-    expect(screen.getByText('42%')).toBeInTheDocument();
+    expect(screen.getByRole('progressbar')).toHaveAttribute('value', '42');
+    expect(screen.getAllByText('42%').length).toBeGreaterThanOrEqual(1);
 
     rerender(<UploadProgress status="error" percent={42} onRetry={onRetry} onCancel={onCancel} />);
     fireEvent.click(screen.getByRole('button', { name: 'Retry upload' }));

@@ -4,6 +4,10 @@ export interface ProgressBarProps {
   className?: string;
 }
 
+/**
+ * Uses a native `<progress>` element styled via CSS so zero inline `style` attributes
+ * are needed (compatible with strict `style-src 'self'` CSP with no `'unsafe-inline'`).
+ */
 export function ProgressBar({ value, label, className = '' }: ProgressBarProps) {
   const clamped = Math.max(0, Math.min(100, Math.round(value)));
 
@@ -13,19 +17,14 @@ export function ProgressBar({ value, label, className = '' }: ProgressBarProps) 
         <span className="text-base font-medium text-ink">{label}</span>
         <span className="tabular-nums text-base font-semibold text-ink">{clamped}%</span>
       </div>
-      <div
-        role="progressbar"
+      <progress
         aria-label={label}
-        aria-valuenow={clamped}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        className="h-3 w-full overflow-hidden rounded-[10px] border border-line bg-canvas"
+        value={clamped}
+        max={100}
+        className="fd-progress block h-3 w-full overflow-hidden rounded-[10px] border border-line bg-canvas"
       >
-        <div
-          className="h-full bg-accent transition-[width] duration-200"
-          style={{ width: `${clamped}%` }}
-        />
-      </div>
+        {clamped}%
+      </progress>
     </div>
   );
 }

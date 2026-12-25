@@ -1,7 +1,14 @@
 const DEFAULT_TIMEOUT_MS = 10_000;
 
 export type ApiSessionStatus =
-  'waiting' | 'joined' | 'uploading' | 'ready' | 'done' | 'expired' | 'cancelled';
+  | 'waiting'
+  | 'joined'
+  | 'uploading'
+  | 'ready'
+  | 'awaiting_approval'
+  | 'done'
+  | 'expired'
+  | 'cancelled';
 
 export const TERMINAL_SESSION_STATUSES: readonly ApiSessionStatus[] = [
   'done',
@@ -36,16 +43,29 @@ export interface SessionFileInfo {
   readonly mime_type: string;
 }
 
+export type TextKind = 'plain' | 'link' | 'code';
+
 export interface ReceiverStatusResponse {
   readonly id: string;
   readonly role: 'receiver';
   readonly status: ApiSessionStatus;
   readonly match_number: number;
   readonly expires_at: string;
+  readonly claim_expires_at?: string | null;
   readonly phone_connected: boolean;
   readonly can_download: boolean;
   readonly file: SessionFileInfo | null;
   readonly text_body: string | null;
+  readonly text_kind: TextKind | null;
+}
+
+export interface SubmitTextResponse {
+  readonly id: string;
+  readonly status: 'ready';
+  readonly text_kind: TextKind;
+  readonly char_count: number;
+  readonly collection_code?: string;
+  readonly expires_at: string;
 }
 
 export interface SenderStatusResponse {
@@ -54,6 +74,7 @@ export interface SenderStatusResponse {
   readonly status: ApiSessionStatus;
   readonly match_number: number;
   readonly expires_at: string;
+  readonly claim_expires_at?: string | null;
   readonly can_download: false;
   readonly file: SessionFileInfo | null;
 }
@@ -82,6 +103,34 @@ export interface CompleteUploadResponse {
   readonly id: string;
   readonly status: 'ready';
   readonly file: SessionFileInfo;
+  readonly collection_code?: string;
+  readonly expires_at: string;
+}
+
+export interface CreateCodeSessionResponse {
+  readonly id: string;
+  readonly flow_type: 'code';
+  readonly sender_secret: string;
+  readonly match_number: number;
+  readonly status: 'joined';
+  readonly expires_at: string;
+}
+
+export interface ClaimCodeResponse {
+  readonly id: string;
+  readonly receiver_secret: string;
+  readonly match_number: number;
+  readonly status: 'awaiting_approval';
+  readonly claim_expires_at: string;
+  readonly expires_at: string;
+}
+
+export interface DecideClaimResponse {
+  readonly id: string;
+  readonly status: 'ready' | 'cancelled';
+  readonly decision: 'approve' | 'reject';
+  readonly file_deleted?: boolean;
+  readonly deletion_status?: DeletionStatus;
   readonly expires_at: string;
 }
 
@@ -130,6 +179,7 @@ function isValidStatus(value: unknown): value is ApiSessionStatus {
     value === 'joined' ||
     value === 'uploading' ||
     value === 'ready' ||
+    value === 'awaiting_approval' ||
     value === 'done' ||
     value === 'expired' ||
     value === 'cancelled'
@@ -360,10 +410,18 @@ export async function getSessionStatus(
       status: payload['status'],
       match_number: payload['match_number'],
       expires_at: payload['expires_at'],
+      claim_expires_at:
+        typeof payload['claim_expires_at'] === 'string' ? payload['claim_expires_at'] : null,
       phone_connected: Boolean(payload['phone_connected']),
       can_download: Boolean(payload['can_download']),
       file: parseFileInfo(payload['file']),
       text_body: typeof payload['text_body'] === 'string' ? payload['text_body'] : null,
+      text_kind:
+        payload['text_kind'] === 'plain' ||
+        payload['text_kind'] === 'link' ||
+        payload['text_kind'] === 'code'
+          ? payload['text_kind']
+          : null,
     };
   }
 
@@ -373,6 +431,8 @@ export async function getSessionStatus(
     status: payload['status'],
     match_number: payload['match_number'],
     expires_at: payload['expires_at'],
+    claim_expires_at:
+      typeof payload['claim_expires_at'] === 'string' ? payload['claim_expires_at'] : null,
     can_download: false,
     file: parseFileInfo(payload['file']),
   };
@@ -594,6 +654,8 @@ export async function completeUpload(
     id: payload['id'],
     status: 'ready',
     file,
+    collection_code:
+      typeof payload['collection_code'] === 'string' ? payload['collection_code'] : undefined,
     expires_at: payload['expires_at'],
   };
 }
@@ -632,5 +694,181 @@ export async function requestDownloadUrl(
     file_name: payload['file_name'],
     file_size: typeof payload['file_size'] === 'number' ? payload['file_size'] : null,
     mime_type: typeof payload['mime_type'] === 'string' ? payload['mime_type'] : null,
+  };
+}
+
+export async function submitTextSnippet(
+  options: SessionsApiOptions,
+  sessionId: string,
+  senderSecret: string,
+  textKind: TextKind,
+  textBody: string,
+): Promise<SubmitTextResponse> {
+  const payload = await requestJson(
+    `${sessionsBase(options.apiBaseUrl)}/${encodeURIComponent(sessionId)}/text`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${senderSecret}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ text_kind: textKind, text_body: textBody }),
+    },
+    options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    options.signal,
+  );
+
+  if (
+    !isRecord(payload) ||
+    typeof payload['id'] !== 'string' ||
+    payload['status'] !== 'ready' ||
+    (payload['text_kind'] !== 'plain' &&
+      payload['text_kind'] !== 'link' &&
+      payload['text_kind'] !== 'code') ||
+    typeof payload['char_count'] !== 'number' ||
+    !isValidIsoDate(payload['expires_at'])
+  ) {
+    throw new ApiError(
+      'UNEXPECTED_RESPONSE',
+      'The server returned an invalid text transfer response.',
+      502,
+    );
+  }
+
+  return {
+    id: payload['id'],
+    status: 'ready',
+    text_kind: payload['text_kind'],
+    char_count: payload['char_count'],
+    collection_code:
+      typeof payload['collection_code'] === 'string' ? payload['collection_code'] : undefined,
+    expires_at: payload['expires_at'],
+  };
+}
+
+export async function createCodeSession(
+  options: SessionsApiOptions,
+): Promise<CreateCodeSessionResponse> {
+  const payload = await requestJson(
+    `${sessionsBase(options.apiBaseUrl)}/code`,
+    { method: 'POST' },
+    options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    options.signal,
+  );
+
+  if (
+    !isRecord(payload) ||
+    typeof payload['id'] !== 'string' ||
+    payload['flow_type'] !== 'code' ||
+    typeof payload['sender_secret'] !== 'string' ||
+    typeof payload['match_number'] !== 'number' ||
+    payload['status'] !== 'joined' ||
+    !isValidIsoDate(payload['expires_at'])
+  ) {
+    throw new ApiError(
+      'UNEXPECTED_RESPONSE',
+      'The server returned an invalid code session response.',
+      502,
+    );
+  }
+
+  return {
+    id: payload['id'],
+    flow_type: 'code',
+    sender_secret: payload['sender_secret'],
+    match_number: payload['match_number'],
+    status: 'joined',
+    expires_at: payload['expires_at'],
+  };
+}
+
+export async function claimByCode(
+  options: SessionsApiOptions,
+  code: string,
+): Promise<ClaimCodeResponse> {
+  const payload = await requestJson(
+    `${sessionsBase(options.apiBaseUrl)}/claim`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    },
+    options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    options.signal,
+  );
+
+  if (
+    !isRecord(payload) ||
+    typeof payload['id'] !== 'string' ||
+    typeof payload['receiver_secret'] !== 'string' ||
+    typeof payload['match_number'] !== 'number' ||
+    payload['status'] !== 'awaiting_approval' ||
+    !isValidIsoDate(payload['claim_expires_at']) ||
+    !isValidIsoDate(payload['expires_at'])
+  ) {
+    throw new ApiError(
+      'UNEXPECTED_RESPONSE',
+      'The server returned an invalid claim response.',
+      502,
+    );
+  }
+
+  return {
+    id: payload['id'],
+    receiver_secret: payload['receiver_secret'],
+    match_number: payload['match_number'],
+    status: 'awaiting_approval',
+    claim_expires_at: payload['claim_expires_at'],
+    expires_at: payload['expires_at'],
+  };
+}
+
+export async function decideCodeClaim(
+  options: SessionsApiOptions,
+  sessionId: string,
+  senderSecret: string,
+  decision: 'approve' | 'reject',
+): Promise<DecideClaimResponse> {
+  const payload = await requestJson(
+    `${sessionsBase(options.apiBaseUrl)}/${encodeURIComponent(sessionId)}/approve`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${senderSecret}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ decision }),
+    },
+    options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    options.signal,
+  );
+
+  if (
+    !isRecord(payload) ||
+    typeof payload['id'] !== 'string' ||
+    (payload['status'] !== 'ready' && payload['status'] !== 'cancelled') ||
+    (payload['decision'] !== 'approve' && payload['decision'] !== 'reject') ||
+    !isValidIsoDate(payload['expires_at'])
+  ) {
+    throw new ApiError(
+      'UNEXPECTED_RESPONSE',
+      'The server returned an invalid approval response.',
+      502,
+    );
+  }
+
+  return {
+    id: payload['id'],
+    status: payload['status'],
+    decision: payload['decision'],
+    file_deleted:
+      typeof payload['file_deleted'] === 'boolean' ? payload['file_deleted'] : undefined,
+    deletion_status:
+      payload['deletion_status'] === 'deleted' ||
+      payload['deletion_status'] === 'already_deleted' ||
+      payload['deletion_status'] === 'pending_cleanup'
+        ? payload['deletion_status']
+        : undefined,
+    expires_at: payload['expires_at'],
   };
 }

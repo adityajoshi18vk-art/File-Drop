@@ -12,6 +12,7 @@ import { ConfirmationDialog } from '../components/common/ConfirmationDialog';
 import { Countdown } from '../components/transfer/Countdown';
 import { FileDetails } from '../components/transfer/FileDetails';
 import { SafetyNotice } from '../components/transfer/SafetyNotice';
+import { TextDisplay } from '../components/transfer/TextDisplay';
 import { useSubmitGuard } from '../hooks/useSubmitGuard';
 import { getRuntimeConfig } from '../lib/runtimeConfig';
 import { clearReceiverSession, loadReceiverSession } from '../lib/sessionStore';
@@ -20,6 +21,7 @@ import {
   cancelSession,
   getSessionStatus,
   requestDownloadUrl,
+  type TextKind,
 } from '../services/sessionsApi';
 import { getFileExtension } from '../utils/format';
 import { PREVIEW_FILE, PREVIEW_REMAINING_SECONDS } from '../data/mockStates';
@@ -32,6 +34,7 @@ export function ReceiveReceivedPage() {
   const isLive = storedSession !== null && runtime.ok;
 
   const [liveFile, setLiveFile] = useState<PreviewFile | null>(null);
+  const [liveText, setLiveText] = useState<{ body: string; kind: TextKind } | null>(null);
   const [expiresAt, setExpiresAt] = useState<string | null>(storedSession?.expiresAt ?? null);
   const [isLoadingFile, setIsLoadingFile] = useState<boolean>(isLive);
   const [downloadError, setDownloadError] = useState<{ code: string; message: string } | null>(
@@ -78,6 +81,13 @@ export function ReceiveReceivedPage() {
             mimeType: status.file.mime_type,
             extension: getFileExtension(status.file.name),
           });
+          setLiveText(null);
+        } else if (status.role === 'receiver' && status.text_body) {
+          setLiveText({
+            body: status.text_body,
+            kind: status.text_kind ?? 'plain',
+          });
+          setLiveFile(null);
         }
       })
       .catch((error: unknown) => {
@@ -198,10 +208,12 @@ export function ReceiveReceivedPage() {
           <div className="flex flex-col gap-6">
             <div>
               <h1 id="received-title" className="text-2xl font-semibold tracking-tight text-ink">
-                Ready to download
+                {liveText ? 'Text received' : 'Ready to download'}
               </h1>
               <p className="mt-2 text-base leading-6 text-ink-muted">
-                Save the file to this computer, then tap Done to delete the copy from the server.
+                {liveText
+                  ? 'Copy what you need, then tap Done to delete it from the database.'
+                  : 'Save the file to this computer, then tap Done to delete the copy from the server.'}
               </p>
             </div>
 
@@ -212,15 +224,17 @@ export function ReceiveReceivedPage() {
                   strokeWidth={1.75}
                   aria-hidden="true"
                 />
-                <span className="text-base text-ink-muted">Loading file details...</span>
+                <span className="text-base text-ink-muted">Loading received content...</span>
               </div>
+            ) : liveText ? (
+              <TextDisplay textBody={liveText.body} textKind={liveText.kind} />
             ) : displayedFile ? (
               <FileDetails file={displayedFile} />
             ) : (
               <ErrorBox
                 code="FILE_NOT_READY"
-                title="No file is available"
-                message="The sender has not completed an upload for this session."
+                title="No content is available"
+                message="The sender has not completed a transfer for this session."
                 nextStep="Return to the QR screen or start a new receive session."
               />
             )}
@@ -237,7 +251,7 @@ export function ReceiveReceivedPage() {
             ) : null}
 
             <div className="flex flex-col gap-3 sm:flex-row">
-              {displayedFile ? (
+              {liveText ? null : displayedFile ? (
                 <PrimaryButton
                   fullWidth
                   isLoading={downloadGuard.isSubmitting}

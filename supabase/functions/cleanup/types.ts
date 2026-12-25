@@ -6,7 +6,15 @@ export interface ClaimedSession {
 
 export interface SessionLifecycleState {
   readonly id: string;
-  readonly status: 'waiting' | 'joined' | 'uploading' | 'ready' | 'done' | 'expired' | 'cancelled';
+  readonly status:
+    | 'waiting'
+    | 'joined'
+    | 'uploading'
+    | 'ready'
+    | 'awaiting_approval'
+    | 'done'
+    | 'expired'
+    | 'cancelled';
   readonly expires_at: string;
 }
 

@@ -84,6 +84,28 @@
   font-variant-numeric: tabular-nums;
 }
 
+.fd-progress {
+  appearance: none;
+  -webkit-appearance: none;
+  background-color: var(--color-canvas);
+}
+
+.fd-progress::-webkit-progress-bar {
+  background-color: var(--color-canvas);
+  border-radius: 10px;
+}
+
+.fd-progress::-webkit-progress-value {
+  background-color: var(--color-accent);
+  border-radius: 10px;
+  transition: width 200ms ease;
+}
+
+.fd-progress::-moz-progress-bar {
+  background-color: var(--color-accent);
+  border-radius: 10px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

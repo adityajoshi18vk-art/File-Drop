@@ -13,28 +13,33 @@ All session secrets travel in the `Authorization: Bearer <secret>` header.
 
 ## Gateway Authentication & CORS
 
-- `supabase/config.toml` sets `[functions.sessions] verify_jwt = false` because File Drop is a public, no-login utility whose endpoints authenticate callers with opaque per-session bearer secrets (`receiver_secret`, `sender_secret`, `join_token`) rather than Supabase user JWTs.
-- Disabling gateway JWT verification does **not** make session data public. Every protected endpoint independently verifies the session UUID, SHA-256 secret hash (constant-time), caller role, expiry, and state.
-- CORS allows only exact origins listed in `ALLOWED_ORIGINS` (production domain + localhost development origins). Disallowed `Origin` headers receive `403 ORIGIN_NOT_ALLOWED`. Requests without an `Origin` header are still authenticated strictly by Bearer secret because CORS is not an auth boundary.
-- `supabase/functions/sessions/supabaseRepository.ts` prefers the modern `SUPABASE_SECRET_KEYS` JSON dictionary (`default`) and falls back to legacy `SUPABASE_SERVICE_ROLE_KEY`.
+- `supabase/config.toml` sets `verify_jwt = false` on both `sessions` and `cleanup` because callers use opaque per-session bearer secrets (or `CLEANUP_SECRET` for the scheduler) rather than Supabase user JWTs.
+- Every protected endpoint independently verifies session UUID, SHA-256 secret hash (constant-time), role, expiry, state, and atomic rate limits.
+- CORS allows only exact origins in `ALLOWED_ORIGINS` (production domain + localhost dev origins). Disallowed `Origin` headers receive `403 ORIGIN_NOT_ALLOWED`.
 
 ## Implemented Session Endpoints
 
-| Method & Path             | Caller                          | Responsibility                                                                                                                                                                               |
-| ------------------------- | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST /sessions`          | PC (public)                     | Generate UUID, 256-bit `receiver_secret`, 256-bit `join_token`, unbiased 2-digit `match_number`; store SHA-256 hashes only; return credentials + `expires_at` (`201`).                       |
-| `POST /sessions/:id/join` | Phone (`Bearer <join_token>`)   | Atomically verify `join_hash`, expiry, and `waiting` state; set `joined`, generate & hash 256-bit `sender_secret`, wipe `join_hash = NULL`; return `sender_secret` + `match_number` (`200`). |
-| `GET /sessions/:id`       | PC or Phone (`Bearer <secret>`) | Return role-specific status without secrets, hashes, or `file_path` (`200`). Auto-expires overdue sessions.                                                                                  |
-| `DELETE /sessions/:id`    | PC or Phone (`Bearer <secret>`) | Idempotent cancel (or receiver `done` when `ready`). Rejects sender cancelling a `ready` session (`409 INVALID_TRANSITION`).                                                                 |
+| Method & Path                    | Caller                               | Responsibility                                                                                                                          |
+| -------------------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /sessions`                 | PC (public)                          | Rate-limited (`10/10m/IP`) + active-session cap; generates UUID, 256-bit secrets, unbiased match number; stores SHA-256 hashes (`201`). |
+| `POST /sessions/:id/join`        | Phone (`Bearer <join_token>`)        | Rate-limited; atomically verifies `join_hash`, sets `joined`, issues 256-bit `sender_secret`, wipes `join_hash = NULL` (`200`).         |
+| `POST /sessions/:id/upload-url`  | Phone (`Bearer <sender_secret>`)     | Rate-limited + daily cap + storage cap + kill switch; validates metadata, generates random object key, returns signed upload URL.       |
+| `POST /sessions/:id/complete`    | Phone (`Bearer <sender_secret>`)     | Rate-limited; verifies stored size, MIME, magic bytes / UTF-8; deletes rejected or late objects; atomically sets `ready`.               |
+| `POST /sessions/:id/text`        | Phone (`Bearer <sender_secret>`)     | Rate-limited; validates `plain`/`link`/`code` (max 20,000 Unicode chars, HTTP/HTTPS only for links); atomically sets `ready`.           |
+| `GET /sessions/:id`              | PC or Phone (`Bearer <secret>`)      | Rate-limited (per-IP & per-session); returns role-specific status without secrets/hashes/`file_path`. Text returned to receiver only.   |
+| `GET /sessions/:id/download-url` | PC only (`Bearer <receiver_secret>`) | Rate-limited; rejects sender (`403`); returns 60s signed attachment URL with sanitized Unicode-safe filename.                           |
+| `DELETE /sessions/:id`           | PC or Phone (`Bearer <secret>`)      | Idempotent cancel or receiver `done`; purges Storage objects, scrubs metadata/text, returns explicit `file_deleted`/`deletion_status`.  |
 
-## Pending Endpoints (Next Phase)
+## Scheduler Endpoint
 
-- `POST /sessions/:id/upload-url`
-- `POST /sessions/:id/complete`
-- `GET /sessions/:id/download-url` (PC only; rejects `sender_secret`)
+| Method & Path   | Caller                                      | Responsibility                                                                                                               |
+| --------------- | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `POST /cleanup` | Trusted scheduler (`Bearer CLEANUP_SECRET`) | Fails closed (`503`) if unconfigured; expires overdue sessions, purges closed/late/orphan Storage objects & old rate limits. |
 
-## Future Endpoints (F8 — Code Flow)
+## Code-First Flow Endpoints (F8 — Upload First, Collect Later)
 
-- Create a code-based upload session (must use keyed HMAC-SHA-256 for `code_hash`, not plain SHA-256)
-- Claim a 6-digit code (rate-limited, single claim)
-- Approve or reject a pending claim from the sender's phone
+| Method & Path                | Caller                           | Responsibility                                                                                                                               |
+| ---------------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /sessions/code`        | Phone (public)                   | Rate-limited + active-session cap; creates `flow_type = 'code'` session in `joined` state with `sender_secret` and `receiver_hash = NULL`.   |
+| `POST /sessions/claim`       | PC (public)                      | Rate-limited (`10/10m/IP` + global cap); HMAC-hashes 6-digit code, moves `ready → awaiting_approval`, wipes `code_hash`, uniform `404` miss. |
+| `POST /sessions/:id/approve` | Phone (`Bearer <sender_secret>`) | Atomic `approve` (promotes `claim_receiver_hash → receiver_hash`) or `reject` (cancels, wipes code/claim/text, deletes Storage object).      |

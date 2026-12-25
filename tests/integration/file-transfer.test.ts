@@ -128,7 +128,7 @@ function createHarness(options?: {
       }
       const authorized =
         actorRole === 'receiver'
-          ? constantTimeEqual(record.receiver_hash, actorHash)
+          ? record.receiver_hash !== null && constantTimeEqual(record.receiver_hash, actorHash)
           : record.sender_hash !== null && constantTimeEqual(record.sender_hash, actorHash);
       if (!authorized) {
         return {
@@ -277,6 +277,16 @@ function createHarness(options?: {
         }
       }
       return total;
+    },
+
+    async countActiveSessions(): Promise<number> {
+      let count = 0;
+      for (const session of sessions.values()) {
+        if (['waiting', 'joined', 'uploading', 'ready'].includes(session.status)) {
+          count += 1;
+        }
+      }
+      return count;
     },
 
     async checkRateLimit(bucketKey: string, limit: number): Promise<RateLimitResult> {

@@ -35,6 +35,9 @@ export function HomePage() {
               >
                 Receive
               </LinkButton>
+              <LinkButton to="/collect" variant="ghost" size="md" fullWidth>
+                Collect with a 6-digit code
+              </LinkButton>
             </div>
 
             <div className="flex flex-col justify-between gap-4 rounded-[10px] border border-line bg-canvas p-5">
@@ -52,6 +55,9 @@ export function HomePage() {
                 icon={<Smartphone className="h-5 w-5" strokeWidth={1.75} />}
               >
                 Send
+              </LinkButton>
+              <LinkButton to="/send/code" variant="ghost" size="md" fullWidth>
+                Upload first, get a code
               </LinkButton>
             </div>
           </div>
